@@ -3,7 +3,7 @@
  * Shows real-time meters, latency, and stop/mute controls while streaming.
  */
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useCallback } from 'react';
 import {
   StyleSheet,
   Text,
@@ -50,8 +50,6 @@ export default function StreamingScreen({
   audioSource,
   lastSendTime,
 }: StreamingScreenProps) {
-  const [lastSendTime, setLastSendTime] = useState<number>(0);
-
   const handleStop = useCallback(() => {
     onStop();
   }, [onStop]);
