@@ -51,6 +51,12 @@ set_target_properties(ojowaPTM-obs PROPERTIES
     WINDOWS_OUTPUT_DIRECTORY "bin/64bit"
 )
 
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(ojowaPTM-protocol-tests tests/protocol-tests.cpp)
+    add_test(NAME ojowaPTM-protocol-tests COMMAND ojowaPTM-protocol-tests)
+endif()
+
 # Configure CPack with WiX template
 set(CPACK_WIX_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/ojowaptm-obs-plugin.wxs")
 set(CPACK_WIX_PATCH_PATH "${CMAKE_CURRENT_SOURCE_DIR}")

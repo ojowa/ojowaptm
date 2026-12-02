@@ -1,6 +1,6 @@
 /**
  * StreamingScreen.tsx — ojowaPTM active streaming screen.
- * Shows real-time meters, latency, and stop/mute controls while streaming.
+ * Shows real-time meters, OBS round-trip time, and stop/mute controls.
  */
 
 import React, { useEffect, useCallback } from 'react';
@@ -19,8 +19,8 @@ import {
 import { AudioCaptureService } from '../services/AudioCaptureService';
 import { WiFiStreamService } from '../services/WiFiStreamService';
 import { UltraLowLatencyStreamService } from '../services/UltraLowLatencyStreamService';
-import type { AudioConfig, ObsConnection, StreamState } from '../types';
-import { DEFAULT_AUDIO_CONFIG, DEFAULT_OBS_PORT } from '../types';
+import type { AudioConfig, AudioSource, ObsConnection, StreamState } from '../types';
+import { AUDIO_SOURCE_OPTIONS, DEFAULT_AUDIO_CONFIG, DEFAULT_OBS_PORT } from '../types';
 import { baseStyles, statusBadgeStyles } from '../styles/common';
 
 type StreamingScreenProps = {
@@ -32,8 +32,8 @@ type StreamingScreenProps = {
   onStop: () => void;
   onToggleMute: () => void;
   onToggleUltraLowLatency: (value: boolean) => void;
-  onUpdateAudioSource: (source: string) => void;
-  audioSource: string;
+  onUpdateAudioSource: (source: AudioSource) => void;
+  audioSource: AudioSource;
   lastSendTime: number;
 };
 
@@ -50,6 +50,8 @@ export default function StreamingScreen({
   audioSource,
   lastSendTime,
 }: StreamingScreenProps) {
+  const levelWidth = `${state.level * 100}%` as `${number}%`;
+  const rttWidth = `${Math.min((state.lastRttMs ?? 0) / 100, 1) * 100}%` as `${number}%`;
   const handleStop = useCallback(() => {
     onStop();
   }, [onStop]);
@@ -102,20 +104,31 @@ export default function StreamingScreen({
           <Text style={styles.levelText}>{Math.round(state.level * 100)}%</Text>
         </View>
         <View style={styles.meterTrack}>
-          <View style={[styles.meterFill, { width: state.level * 100 + '%' }]} />
+          <View style={[styles.meterFill, { width: levelWidth }]} />
         </View>
       </View>
 
       <View style={styles.meterCard}>
         <View style={styles.meterHeader}>
-          <Text style={styles.sectionTitle}>Latency</Text>
-          <Text style={styles.levelText}>{state.last_latency_ms ? `${state.last_latency_ms}ms` : '—'}</Text>
+          <Text style={styles.sectionTitle}>OBS round-trip time</Text>
+          <Text style={styles.levelText}>
+            {state.lastRttMs !== null ? `${state.lastRttMs.toFixed(1)} ms` : '—'}
+          </Text>
         </View>
         <View style={styles.meterTrack}>
-          <View style={[styles.meterFill, { width: Math.min(state.last_latency_ms / 100, 1) * 100 + '%' }]} />
+          <View
+            style={[
+              styles.meterFill,
+              { width: rttWidth },
+            ]}
+          />
         </View>
         <Text style={styles.latencyDetail}>
-          {lastSendTime > 0 ? `Last send: ${Date.now() - lastSendTime} ms ago` : 'Waiting for first send…'}
+          {state.lastRttMs !== null
+            ? 'Measured from an audio frame sent to its matching OBS acknowledgement.'
+            : lastSendTime > 0
+              ? `Last audio frame sent ${Date.now() - lastSendTime} ms ago; waiting for OBS acknowledgement.`
+              : 'Waiting for the first OBS acknowledgement.'}
         </Text>
       </View>
 
@@ -132,21 +145,21 @@ export default function StreamingScreen({
           />
         </View>
         <Text style={styles.helpText}>
-          {ultraLowLatency ? 'Native-only path: ~8-15ms latency' : 'Standard JS bridge: ~35-75ms latency'}
+          {ultraLowLatency ? 'Native audio capture path' : 'Standard JavaScript audio bridge'}
         </Text>
       </View>
 
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>Audio Source</Text>
         <View style={styles.sourceRow}>
-          {['mic', 'jack', 'default', 'voice_communication', 'voice_recognition', 'camcorder'].map((source) => (
+          {AUDIO_SOURCE_OPTIONS.map(({ value: source, label }) => (
             <TouchableOpacity
               key={source}
               style={[styles.sourceButton, audioSource === source ? styles.sourceButtonActive : null]}
               onPress={() => onUpdateAudioSource(source)}
             >
               <Text style={[styles.sourceText, audioSource === source ? styles.sourceTextActive : null]}>
-                {source.charAt(0).toUpperCase() + source.slice(1)}
+                {label}
               </Text>
             </TouchableOpacity>
           ))}

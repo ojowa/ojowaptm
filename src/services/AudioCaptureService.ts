@@ -147,8 +147,11 @@ function cleanupSubscriptions(): void {
 
 function base64ToBytes(base64: string): Uint8Array {
   // React Native doesn't have atob/btoa - use built-in polyfill
-  const binary = globalThis.atob
-    ? atob(base64)
+  const atobFunction = Reflect.get(globalThis, 'atob') as
+    | ((value: string) => string)
+    | undefined;
+  const binary = atobFunction
+    ? atobFunction(base64)
     : base64ToBinary(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {

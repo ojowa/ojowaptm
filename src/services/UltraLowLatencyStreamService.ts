@@ -7,13 +7,11 @@
  * Architecture:
  *   Mic → AudioRecord (5ms) → Native TCP → OBS Plugin
  *   No JS bridge, no Base64, no event loop scheduling
- * 
- * Expected latency: 8-15ms end-to-end
+ *   Round-trip time is measured from the matching OBS acknowledgement.
  */
 
 import {
   NativeModules,
-  Platform,
   NativeEventEmitter,
   EmitterSubscription,
 } from 'react-native';
@@ -28,6 +26,7 @@ const { UltraLowLatencyAudio } = NativeModules as {
     stopCapture(): Promise<void>;
     isCapturing(): boolean;
     getFramesSent(): number;
+    testConnection(host: string, port: number): Promise<number>;
   }
 };
 
@@ -38,6 +37,7 @@ type StateChange = (state: {
   error: string | null;
   errorType: StreamErrorType | null;
   nativeError: string | null;
+  lastRttMs?: number | null;
 }) => void;
 
 type CaptureError = {
@@ -51,6 +51,7 @@ export class UltraLowLatencyStreamService {
   private static isStreaming = false;
   private static errorEmitter: NativeEventEmitter | null = null;
   private static errorSubscription: EmitterSubscription | null = null;
+  private static rttSubscription: EmitterSubscription | null = null;
   private static lastCaptureError: CaptureError | null = null;
 
   /**
@@ -109,13 +110,39 @@ export class UltraLowLatencyStreamService {
       (params: { message?: string }) => {
         this.lastCaptureError = this.classifyError(params?.message ?? '');
         console.error('[UltraLowLatency] native error:', this.lastCaptureError);
+        this.isStreaming = false;
+        this.onStateChange?.({
+          connected: false,
+          error: this.lastCaptureError.message,
+          errorType: this.lastCaptureError.type,
+          nativeError: this.lastCaptureError.message,
+        });
+        UltraLowLatencyAudio?.stopCapture().catch((err) => {
+          console.error('[UltraLowLatency] cleanup after native error failed:', err);
+        });
+      }
+    );
+    this.rttSubscription = this.errorEmitter.addListener(
+      'onRtt',
+      (params: { rttMs?: number }) => {
+        if (typeof params?.rttMs !== 'number' || !Number.isFinite(params.rttMs)) return;
+        if (!this.isStreaming || !UltraLowLatencyAudio?.isCapturing()) return;
+        this.onStateChange?.({
+          connected: true,
+          error: null,
+          errorType: null,
+          nativeError: null,
+          lastRttMs: params.rttMs,
+        });
       }
     );
   }
 
   private static stopErrorListening(): void {
     this.errorSubscription?.remove();
+    this.rttSubscription?.remove();
     this.errorSubscription = null;
+    this.rttSubscription = null;
     this.errorEmitter = null;
   }
 
@@ -156,8 +183,6 @@ export class UltraLowLatencyStreamService {
         // Give it time to connect — native TCP connect has 2000ms timeout,
         // so we wait at least 3500ms to allow connection + capture startup
         setTimeout(() => {
-          this.stopErrorListening();
-
           if (UltraLowLatencyAudio.isCapturing()) {
             UltraLowLatencyStreamService.isStreaming = true;
             this.lastCaptureError = null;
@@ -200,6 +225,10 @@ export class UltraLowLatencyStreamService {
               errorType,
               nativeError: captured?.message ?? null,
             });
+            UltraLowLatencyAudio.stopCapture().catch((stopError) => {
+              console.error('Failed to clean up failed native capture:', stopError);
+            });
+            this.stopErrorListening();
             resolve(false);
           }
         }, 3500);
@@ -213,6 +242,9 @@ export class UltraLowLatencyStreamService {
             : `Failed to start: ${captured.message}`,
           errorType: captured.type,
           nativeError: String(err),
+        });
+        UltraLowLatencyAudio.stopCapture().catch((stopError) => {
+          console.error('Failed to clean up after native startup exception:', stopError);
         });
         this.stopErrorListening();
         resolve(false);
@@ -234,24 +266,33 @@ export class UltraLowLatencyStreamService {
     return UltraLowLatencyStreamService.isStreaming && (UltraLowLatencyAudio?.isCapturing() ?? false);
   }
 
+  static async testConnection(connection: ObsConnection): Promise<number> {
+    if (!UltraLowLatencyAudio) {
+      throw new Error('UltraLowLatencyAudio native module not available');
+    }
+    return UltraLowLatencyAudio.testConnection(connection.host, connection.port);
+  }
+
   static async disconnect(): Promise<boolean> {
+    let stopSucceeded = true;
     if (UltraLowLatencyAudio) {
       try {
         await UltraLowLatencyAudio.stopCapture();
       } catch (err) {
         console.error('UltraLowLatencyAudio stopCapture error:', err);
+        stopSucceeded = false;
       }
     }
     UltraLowLatencyStreamService.isStreaming = false;
     this.lastCaptureError = null;
-    this.stopErrorListening();
+    if (stopSucceeded) this.stopErrorListening();
     UltraLowLatencyStreamService.onStateChange?.({
       connected: false,
-      error: null,
-      errorType: null,
-      nativeError: null,
+      error: stopSucceeded ? null : 'Failed to stop native audio workers',
+      errorType: stopSucceeded ? null : 'unknown',
+      nativeError: stopSucceeded ? null : 'stopCapture failed',
     });
-    return true;
+    return stopSucceeded;
   }
 
   static getFramesSent(): number {

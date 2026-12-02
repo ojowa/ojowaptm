@@ -1,63 +1,28 @@
 /**
  * WiFiStreamService.ts
- * TCP client that connects to the OBS plugin (ojowaPTM OBS plugin) and streams
- * raw s16le PCM audio over WiFi.
+ * TCP client that streams protocol-v1 PCM frames to the OBS plugin.
  *
- * Wire format (little-endian):
- *   [4 bytes] magic "OPTM" (0x4F 0x50 0x54 0x4D)
- *   [2 bytes] sampleRate  (uint16 LE, e.g. 48000)
- *   [2 bytes] channels    (uint16 LE, e.g. 1)
- *   [2 bytes] bitDepth    (uint16 LE, e.g. 16)
- *   [N bytes] PCM payload (s16le interleaved)
- *
- * Each TCP send = one header + one PCM chunk (20ms).
+ * Audio frames are length-prefixed; ACKs are parsed as a TCP byte stream and
+ * matched by sequence number to measure phone-local round-trip time.
  */
 
 import TcpSocket from 'react-native-tcp-socket';
-import type { AudioConfig, ObsConnection } from '../types';
-import { STREAM_MAGIC, STREAM_HEADER_SIZE } from '../types';
+import type { AudioConfig, ObsConnection, StreamErrorType } from '../types';
+import {
+  AckTracker,
+  encodeAudioFrame,
+  monotonicNowMs,
+  ObsFrameParser,
+  ObsFrameType,
+} from './ObsProtocol';
 
-// atob/btoa polyfills for React Native
-if (typeof globalThis.atob === 'undefined') {
-  globalThis.atob = (base64: string) => {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
-    let output = '';
-    let buffer = 0;
-    let bits = 0;
-    for (let i = 0; i < base64.length; i++) {
-      const char = base64.charAt(i);
-      if (char === '=') break;
-      const index = chars.indexOf(char);
-      if (index === -1) continue;
-      buffer = (buffer << 6) | index;
-      bits += 6;
-      if (bits >= 8) {
-        bits -= 8;
-        output += String.fromCharCode((buffer >> bits) & 0xff);
-      }
-    }
-    return output;
-  };
-}
-if (typeof globalThis.btoa === 'undefined') {
-  globalThis.btoa = (binary: string) => {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
-    let output = '';
-    for (let i = 0; i < binary.length; i += 3) {
-      const b1 = binary.charCodeAt(i);
-      const b2 = binary.charCodeAt(i + 1);
-      const b3 = binary.charCodeAt(i + 2);
-      const n = ((b1 & 0xff) << 16) | ((b2 & 0xff) << 8) | (b3 & 0xff);
-      output += chars.charAt((n >> 18) & 0x3f);
-      output += chars.charAt((n >> 12) & 0x3f);
-      output += chars.charAt((n >> 6) & 0x3f);
-      output += chars.charAt(n & 0x3f);
-    }
-    return output.replace(/A+$/, (match) => '='.repeat(match.length));
-  };
-}
-
-type StateChange = (state: { connected: boolean; error: string | null }) => void;
+type StateChange = (state: {
+  connected: boolean;
+  error: string | null;
+  errorType?: StreamErrorType | null;
+  nativeError?: string | null;
+  lastRttMs?: number | null;
+}) => void;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let socket: any = null;
@@ -66,11 +31,12 @@ let reconnectTimer: any = null;
 let reconnectAttempts = 0;
 let isIntentionalDisconnect = false;
 const MAX_RECONNECT = 10;
-
-let pendingPcm: Int16Array[] = [];
-let flushTimer: any = null;
-const FLUSH_INTERVAL_MS = 20;
 let isReconnecting = false;
+let writeBlocked = false;
+let backpressureReported = false;
+let nextSequence = 0;
+const ackTracker = new AckTracker(monotonicNowMs);
+let frameParser = new ObsFrameParser();
 
 export class WiFiStreamService {
   private static onStateChange: StateChange | null = null;
@@ -79,74 +45,158 @@ export class WiFiStreamService {
     connection: ObsConnection,
     onStateChange: StateChange
   ): Promise<boolean> {
+    return WiFiStreamService.connectInternal(connection, onStateChange, false);
+  }
+
+  private static connectInternal(
+    connection: ObsConnection,
+    onStateChange: StateChange,
+    isRetry: boolean
+  ): Promise<boolean> {
     WiFiStreamService.onStateChange = onStateChange;
-    isIntentionalDisconnect = false; // Reset on new connection
-    return new Promise((resolve, reject) => {
+    isIntentionalDisconnect = false;
+    return new Promise((resolve) => {
       if (socket) {
         socket.destroy();
         socket = null;
       }
       isConnected = false;
-      reconnectAttempts = 0;
+      writeBlocked = false;
+      backpressureReported = false;
+      ackTracker.clear();
+      frameParser = new ObsFrameParser();
+      if (!isRetry) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        reconnectAttempts = 0;
+        isReconnecting = false;
+      }
 
-      socket = TcpSocket.createConnection({
+      const currentSocket = TcpSocket.createConnection({
         port: connection.port,
         host: connection.host,
         tls: false,
       });
+      socket = currentSocket;
+      currentSocket.setNoDelay(true);
 
-      socket.setNoDelay(true);
-
-      // --- Connection timeout (T03): reject if OBS does not accept within 5s ---
       const CONNECT_TIMEOUT_MS = 5000;
-      let connectTimer: any = setTimeout(() => {
+      let settled = false;
+      const resolveOnce = (result: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+      const connectTimer: any = setTimeout(() => {
+        if (socket !== currentSocket) return;
         isConnected = false;
+        writeBlocked = false;
+        backpressureReported = false;
         const msg = `Connection timed out after ${CONNECT_TIMEOUT_MS / 1000}s`;
         console.error(msg);
-        try { socket.destroy(); } catch {}
-        socket = null;
-        WiFiStreamService.onStateChange?.({ connected: false, error: msg });
-        reject(msg);
+        WiFiStreamService.onStateChange?.({ connected: false, error: msg, errorType: 'network' });
+        currentSocket.destroy();
+        resolveOnce(false);
       }, CONNECT_TIMEOUT_MS);
 
-      socket.on('connect', () => {
+      currentSocket.on('connect', () => {
+        if (socket !== currentSocket) return;
         clearTimeout(connectTimer);
         isConnected = true;
         isReconnecting = false;
         reconnectAttempts = 0;
+        writeBlocked = false;
         clearTimeout(reconnectTimer);
-        WiFiStreamService.onStateChange?.({ connected: true, error: null });
+        WiFiStreamService.onStateChange?.({
+          connected: true,
+          error: null,
+          errorType: null,
+        });
         console.log('Connected to OBS at', connection.host + ':' + connection.port);
-        resolve(true);
+        resolveOnce(true);
       });
 
-      socket.on('data', (data: any) => {
-        // Echo/ack from OBS plugin (optional)
-        console.log('OBS data:', data);
+      currentSocket.on('data', (data: Uint8Array | string) => {
+        if (socket !== currentSocket) return;
+        try {
+          if (typeof data === 'string') {
+            throw new Error('OBS response must use binary TCP data');
+          }
+          const chunk = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          frameParser.append(chunk);
+          let frame = frameParser.next();
+          while (frame) {
+            if (frame.type !== ObsFrameType.Ack && frame.type !== ObsFrameType.Pong) {
+              throw new Error(`Unexpected OBS response frame type: ${frame.type}`);
+            }
+            const rtt = ackTracker.acknowledge(frame.sequence);
+            if (rtt !== null) {
+              WiFiStreamService.onStateChange?.({
+                connected: true,
+                error: null,
+                errorType: null,
+                lastRttMs: rtt,
+              });
+            }
+            frame = frameParser.next();
+          }
+        } catch (err) {
+          WiFiStreamService.failSocket(
+            currentSocket,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       });
 
-      socket.on('error', (err: any) => {
+      currentSocket.on('error', (err: Error) => {
+        if (socket !== currentSocket) return;
         clearTimeout(connectTimer);
         isConnected = false;
         const msg = err?.message || 'Socket error';
         console.error('Socket error:', msg);
-        WiFiStreamService.onStateChange?.({ connected: false, error: msg });
-        // T06: Do NOT schedule reconnect here — resolve false and let caller decide.
-        // Reconnection is handled by the 'close' event (hadError path) separately.
-        resolve(false);
+        ackTracker.clear();
+        WiFiStreamService.onStateChange?.({
+          connected: false,
+          error: msg,
+          errorType: 'network',
+        });
+        resolveOnce(false);
       });
 
-      socket.on('close', (hadError: boolean) => {
+      currentSocket.on('close', (hadError: boolean) => {
+        if (socket !== currentSocket) return;
+        clearTimeout(connectTimer);
         isConnected = false;
+        writeBlocked = false;
+        ackTracker.clear();
+        frameParser = new ObsFrameParser();
         console.log('Socket closed, hadError=', hadError);
-        WiFiStreamService.onStateChange?.({ connected: false, error: hadError ? 'Connection lost' : 'Disconnected' });
+        WiFiStreamService.onStateChange?.({
+          connected: false,
+          error: hadError ? 'Connection lost' : 'Disconnected',
+          errorType: hadError ? 'network' : null,
+        });
         if (hadError && !isIntentionalDisconnect) {
           WiFiStreamService._scheduleReconnect(connection, onStateChange);
         }
-        // Reset flag after handling
+        if (socket === currentSocket) socket = null;
         isIntentionalDisconnect = false;
       });
     });
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private static failSocket(currentSocket: any, message: string): void {
+    if (socket !== currentSocket) return;
+    isConnected = false;
+    ackTracker.clear();
+    console.error('OBS protocol/socket failure:', message);
+    WiFiStreamService.onStateChange?.({
+      connected: false,
+      error: message,
+      errorType: 'network',
+    });
+    currentSocket.destroy();
   }
 
   private static _scheduleReconnect(
@@ -156,7 +206,11 @@ export class WiFiStreamService {
     if (reconnectAttempts >= MAX_RECONNECT) {
       console.log('Max reconnect attempts reached');
       isReconnecting = false;
-      WiFiStreamService.onStateChange?.({ connected: false, error: 'Connection lost - max retries reached' });
+      WiFiStreamService.onStateChange?.({
+        connected: false,
+        error: 'Connection lost - max retries reached',
+        errorType: 'network',
+      });
       return;
     }
     isReconnecting = true;
@@ -165,7 +219,7 @@ export class WiFiStreamService {
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
       console.log('Reconnect attempt', reconnectAttempts);
-      WiFiStreamService.connect(connection, onStateChange);
+      WiFiStreamService.connectInternal(connection, onStateChange, true);
     }, delay);
   }
 
@@ -173,21 +227,84 @@ export class WiFiStreamService {
     return isReconnecting;
   }
 
-  static sendPcm(config: AudioConfig, pcm: Int16Array): void {
-    if (!socket || !isConnected) return;
+  static sendPcm(config: AudioConfig, pcm: Int16Array): boolean {
+    if (!socket || !isConnected) return false;
+    if (writeBlocked) {
+      if (!backpressureReported) {
+        backpressureReported = true;
+        WiFiStreamService.onStateChange?.({
+          connected: true,
+          error: 'Network send buffer is full; dropping new audio frames',
+          errorType: 'network',
+        });
+      }
+      return false;
+    }
+    if (pcm.length === 0) return false;
+    if (
+      config.sampleRate !== 48000 ||
+      config.channels !== 1 ||
+      config.bitDepth !== 16 ||
+      config.format !== 's16le'
+    ) {
+      WiFiStreamService.onStateChange?.({
+        connected: false,
+        error: 'Protocol v1 requires 48 kHz mono s16le audio',
+        errorType: 'config',
+      });
+      return false;
+    }
+    if (pcm.byteLength > 8192) {
+      WiFiStreamService.onStateChange?.({
+        connected: true,
+        error: 'PCM frame exceeds the protocol v1 payload limit',
+        errorType: 'config',
+      });
+      return false;
+    }
 
-    const header = buildHeader(config);
-    const pcmBytes = int16ToBytes(pcm);
-    const payload = new Uint8Array(header.length + pcmBytes.length);
-    payload.set(header, 0);
-    payload.set(pcmBytes, header.length);
-
+    const currentSocket = socket;
+    const sequence = nextSequence;
+    nextSequence = (nextSequence + 1) >>> 0;
     try {
-      // react-native-tcp-socket: write accepts Uint8Array/Buffer for binary data
-      // Pass the Uint8Array directly - it will be treated as binary
-      socket.write(payload);
+      const frame = encodeAudioFrame(sequence, pcm);
+      ackTracker.begin(sequence);
+      let accepted = false;
+      let writeCompleted = false;
+      accepted = currentSocket.write(frame, undefined, (err?: Error) => {
+        writeCompleted = true;
+        if (err) {
+          WiFiStreamService.failSocket(currentSocket, err.message);
+        } else if (!accepted && socket === currentSocket) {
+          writeBlocked = false;
+          if (backpressureReported) {
+            backpressureReported = false;
+            WiFiStreamService.onStateChange?.({
+              connected: true,
+              error: null,
+              errorType: null,
+            });
+          }
+        }
+      });
+      if (!accepted && !writeCompleted) {
+        writeBlocked = true;
+        if (!backpressureReported) {
+          backpressureReported = true;
+          WiFiStreamService.onStateChange?.({
+            connected: true,
+            error: 'Network send buffer is full; dropping new audio frames',
+            errorType: 'network',
+          });
+        }
+      }
+      return true;
     } catch (err) {
-      console.error('Failed to send PCM:', err);
+      WiFiStreamService.failSocket(
+        currentSocket,
+        err instanceof Error ? err.message : String(err)
+      );
+      return false;
     }
   }
 
@@ -199,36 +316,22 @@ export class WiFiStreamService {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
     reconnectAttempts = 0;
-    // Mark as intentional disconnect to prevent auto-reconnect
+    isReconnecting = false;
     isIntentionalDisconnect = true;
+    ackTracker.clear();
+    frameParser = new ObsFrameParser();
+    writeBlocked = false;
+    backpressureReported = false;
     if (socket) {
-      try { socket.destroy(); } catch {}
+      const currentSocket = socket;
       socket = null;
+      currentSocket.destroy();
     }
     isConnected = false;
-    WiFiStreamService.onStateChange?.({ connected: false, error: null });
+    WiFiStreamService.onStateChange?.({
+      connected: false,
+      error: null,
+      errorType: null,
+    });
   }
-}
-
-function buildHeader(config: AudioConfig): Uint8Array {
-  const buf = new Uint8Array(STREAM_HEADER_SIZE); // 4 magic + 2 + 2 + 2 + 8
-  buf.set(STREAM_MAGIC, 0);
-  const dv = new DataView(buf.buffer, 4, 14);
-  dv.setUint16(0, config.sampleRate, true);
-  dv.setUint16(2, config.channels, true);
-  dv.setUint16(4, config.bitDepth, true);
-  // Timestamp at offset 10 (8 bytes = uint64 microseconds since epoch)
-  // Use regular numbers instead of BigInt for JSC compatibility
-  const nowMs = Date.now();
-  const nowUs = nowMs * 1000;
-  // Split into high/low 32-bit parts
-  const high = Math.floor(nowUs / 4294967296); // 2^32
-  const low = nowUs % 4294967296;
-  dv.setUint32(6, high, true);
-  dv.setUint32(10, low, true);
-  return buf;
-}
-
-function int16ToBytes(pcm: Int16Array): Uint8Array {
-  return new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
 }

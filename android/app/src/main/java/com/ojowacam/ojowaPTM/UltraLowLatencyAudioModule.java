@@ -6,51 +6,88 @@ import android.media.MediaRecorder;
 import android.os.SystemClock;
 import android.util.Log;
 
+import com.facebook.react.bridge.Arguments;
+import com.facebook.react.bridge.Promise;
 import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
-import com.facebook.react.bridge.Promise;
 import com.facebook.react.bridge.WritableMap;
-import com.facebook.react.bridge.Arguments;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
 
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.Socket;
 import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
     private static final String TAG = "UltraLowLatencyAudio";
-    
-    // Ultra-low latency settings
     private static final int SAMPLE_RATE = 48000;
     private static final int CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO;
     private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
-    private static final int CHUNK_MS = 5;  // 5ms chunks (240 frames @ 48kHz)
-    
-    // Magic header
-    private static final byte[] MAGIC = new byte[] {0x4F, 0x50, 0x54, 0x4D}; // "OPTM"
-    private static final int HEADER_SIZE = 18; // 4 magic + 2 sr + 2 ch + 2 bd + 8 timestamp
+    private static final int CHUNK_MS = 5;
+
+    private static final byte[] MAGIC = new byte[] {0x4f, 0x50, 0x54, 0x4d};
+    private static final int PROTOCOL_VERSION = 1;
+    private static final int HEADER_SIZE = 24;
+    private static final int AUDIO_FRAME = 1;
+    private static final int PING_FRAME = 2;
+    private static final int ACK_FRAME = 3;
+    private static final int PONG_FRAME = 4;
+    private static final int MAX_PAYLOAD_SIZE = 8192;
+    private static final int MAX_PENDING_ACKS = 256;
+    private static final int MAX_QUEUED_AUDIO_FRAMES = 4;
+    private static final int CONNECT_TIMEOUT_MS = 2000;
+    private static final int ACK_TIMEOUT_MS = 2000;
+    private static final int SOCKET_READ_TIMEOUT_MS = 500;
+    private static final int THREAD_STOP_TIMEOUT_MS = 5000;
 
     private final ReactApplicationContext reactContext;
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
-    private final AtomicLong framesSent = new AtomicLong(0);
+    private final AtomicBoolean failureReported = new AtomicBoolean(false);
     private final AtomicBoolean isMuted = new AtomicBoolean(false);
-    
+    private final AtomicInteger nextSequence = new AtomicInteger(0);
+    private final AtomicLong framesSent = new AtomicLong(0);
+    private final AtomicLong droppedAudioFrames = new AtomicLong(0);
+    private final BlockingQueue<AudioPacket> audioQueue =
+        new ArrayBlockingQueue<>(MAX_QUEUED_AUDIO_FRAMES);
+    private final Map<Integer, Long> pendingAcks = new ConcurrentHashMap<>();
+
     private Thread captureThread;
     private Thread networkThread;
-    private AudioRecord audioRecord;
-    private Socket socket;
-    private OutputStream outputStream;
-    private byte[] audioBuffer;
-    private byte[] packetBuffer;
-    private int selectedAudioSource = MediaRecorder.AudioSource.MIC;
-    private String serverHost = "";
-    private int serverPort = 8765;
+    private Thread ackReaderThread;
+    private volatile AudioRecord audioRecord;
+    private volatile Socket socket;
+    private volatile OutputStream outputStream;
+    private volatile int selectedAudioSource = MediaRecorder.AudioSource.MIC;
+    private volatile String serverHost = "";
+    private volatile int serverPort = 8765;
+
+    private static final class AudioPacket {
+        final int sequence;
+        final int sampleFrames;
+        final byte[] bytes;
+
+        AudioPacket(int sequence, int sampleFrames, byte[] bytes) {
+            this.sequence = sequence;
+            this.sampleFrames = sampleFrames;
+            this.bytes = bytes;
+        }
+    }
 
     public UltraLowLatencyAudioModule(ReactApplicationContext reactContext) {
         super(reactContext);
@@ -66,16 +103,14 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     public void setAudioSource(String source) {
         switch (source) {
             case "jack":
+            case "voice_communication":
                 selectedAudioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
                 break;
             case "default":
                 selectedAudioSource = MediaRecorder.AudioSource.DEFAULT;
                 break;
-            case "voice_communication":
-                selectedAudioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
-                break;
             case "voice_recognition":
-                selectedAudioSource = MediaRecorder.AudioSource.VOICE_CALL;
+                selectedAudioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION;
                 break;
             case "camcorder":
                 selectedAudioSource = MediaRecorder.AudioSource.CAMCORDER;
@@ -90,9 +125,9 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
     @ReactMethod
     public void setServer(String host, int port) {
-        this.serverHost = host;
-        this.serverPort = port;
-        Log.i(TAG, "Server set to " + host + ":" + port);
+        serverHost = host == null ? "" : host.trim();
+        serverPort = port;
+        Log.i(TAG, "Server set to " + serverHost + ":" + serverPort);
     }
 
     @ReactMethod
@@ -102,223 +137,433 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void startCapture() {
+    public synchronized void startCapture() {
         if (isRunning.get()) {
             Log.w(TAG, "Already running");
             return;
         }
-        if (serverHost.isEmpty()) {
-            sendError("Server host not set");
+        if (serverHost.isEmpty() || serverPort < 1 || serverPort > 65535) {
+            sendError("Server host or port is invalid");
+            return;
+        }
+        if (!stopAndReleaseResources()) {
+            sendError("Previous audio workers did not stop");
             return;
         }
 
         try {
-            // Use MINIMUM buffer size for ultra-low latency
-            int minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
-            Log.i(TAG, "AudioRecord minBufferSize=" + minBufferSize);
-            int framesPerChunk = (SAMPLE_RATE * CHUNK_MS) / 1000; // 240 frames @ 5ms
-            int chunkBytes = framesPerChunk * 2; // 480 bytes
-            
-            // Use minimum buffer size directly (no rounding up)
+            int minBufferSize =
+                AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
+            if (minBufferSize <= 0) {
+                throw new IOException("AudioRecord returned invalid buffer size " + minBufferSize);
+            }
+            int framesPerChunk = (SAMPLE_RATE * CHUNK_MS) / 1000;
+            int chunkBytes = framesPerChunk * 2;
             int bufferSize = Math.max(minBufferSize, chunkBytes);
-            bufferSize = (bufferSize / 2) * 2; // Align to 16-bit
-            Log.i(TAG, "AudioRecord bufferSize=" + bufferSize);
-            
-            audioRecord = new AudioRecord(
+            bufferSize = ((bufferSize + 1) / 2) * 2;
+
+            AudioRecord recorder = new AudioRecord(
                 selectedAudioSource,
                 SAMPLE_RATE,
                 CHANNEL_CONFIG,
                 AUDIO_FORMAT,
                 bufferSize
             );
-
-            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord failed to initialize, state=" + audioRecord.getState());
-                sendError("AudioRecord init failed (state=" + audioRecord.getState() + ")");
-                return;
+            audioRecord = recorder;
+            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+                int state = recorder.getState();
+                recorder.release();
+                audioRecord = null;
+                throw new IOException("AudioRecord failed to initialize (state=" + state + ")");
             }
-            Log.i(TAG, "AudioRecord initialized successfully");
 
-            audioBuffer = new byte[chunkBytes];
-            packetBuffer = new byte[HEADER_SIZE + chunkBytes];
+            Socket newSocket = new Socket();
+            socket = newSocket;
+            newSocket.setTcpNoDelay(true);
+            newSocket.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
+            newSocket.connect(
+                new InetSocketAddress(serverHost, serverPort),
+                CONNECT_TIMEOUT_MS
+            );
+            outputStream = newSocket.getOutputStream();
 
-            // Connect TCP socket
-            socket = new Socket();
-            socket.setTcpNoDelay(true); // Critical: disable Nagle
-            socket.setReuseAddress(true); // Allow rapid reconnect without EADDRINUSE
-            socket.setSendBufferSize(64 * 1024); // 64KB send buffer
-            Log.i(TAG, "Connecting TCP to " + serverHost + ":" + serverPort);
-            socket.connect(new InetSocketAddress(serverHost, serverPort), 2000);
-            outputStream = socket.getOutputStream();
-            
-            Log.i(TAG, "TCP connected to " + serverHost + ":" + serverPort);
-
-            isRunning.set(true);
+            audioQueue.clear();
+            pendingAcks.clear();
+            nextSequence.set(0);
             framesSent.set(0);
-            Log.i(TAG, "isRunning set to true, starting AudioRecord");
+            droppedAudioFrames.set(0);
+            failureReported.set(false);
 
-            // Start AudioRecord BEFORE threads so captureLoop never blocks on an unstarted recorder
-            audioRecord.startRecording();
-            Log.i(TAG, "AudioRecord started, now launching threads");
+            recorder.startRecording();
+            if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                throw new IOException("AudioRecord did not enter recording state");
+            }
+            isRunning.set(true);
 
-            // Network thread - handles socket writes
             networkThread = new Thread(this::networkLoop, "UltraLowLatency-Network");
-            networkThread.setPriority(Thread.MAX_PRIORITY);
+            ackReaderThread = new Thread(this::ackReaderLoop, "UltraLowLatency-ACK");
+            captureThread = new Thread(
+                () -> captureLoop(new byte[chunkBytes]),
+                "UltraLowLatency-Capture"
+            );
             networkThread.start();
-
-            // Capture thread - reads from AudioRecord
-            captureThread = new Thread(this::captureLoop, "UltraLowLatency-Capture");
-            captureThread.setPriority(Thread.MAX_PRIORITY);
+            ackReaderThread.start();
             captureThread.start();
-
-            Log.i(TAG, "Ultra-low latency capture STARTED: " + CHUNK_MS + "ms chunks, buffer=" + bufferSize);
-
+            Log.i(TAG, "Protocol v1 audio streaming started");
         } catch (Exception e) {
-            Log.e(TAG, "Failed to start: " + e.getClass().getName() + ": " + e.getMessage(), e);
-            sendError("Failed to start: " + e.getClass().getName() + ": " + e.getMessage() + " (host=" + serverHost + ", port=" + serverPort + ")");
-            cleanup();
+            isRunning.set(false);
+            stopAndReleaseResources();
+            String message = "Failed to start: " + e.getClass().getSimpleName() +
+                ": " + e.getMessage();
+            Log.e(TAG, message, e);
+            sendError(message);
         }
     }
 
-    private void captureLoop() {
+    private void captureLoop(byte[] audioBuffer) {
         while (isRunning.get()) {
-            try {
-                int read = audioRecord.read(audioBuffer, 0, audioBuffer.length);
-                if (read > 0 && isRunning.get()) {
-                    // T17: When muted, send silence (zeros) instead of actual PCM
-                    if (isMuted.get()) {
-                        // Build header only, zero out PCM portion
-                        buildPacket(read);
-                        // PCM data already in packetBuffer[18...] from audioRecord.read(),
-                        // but we zero it out for mute
-                        java.util.Arrays.fill(packetBuffer, HEADER_SIZE, HEADER_SIZE + read, (byte) 0);
-                    } else {
-                        // Build packet: header + PCM
-                        buildPacket(read);
-                        // Copy PCM data from audioBuffer into packetBuffer after header
-                        System.arraycopy(audioBuffer, 0, packetBuffer, HEADER_SIZE, read);
-                    }
-                    
-                    outputStream.write(packetBuffer, 0, HEADER_SIZE + read);
-                    outputStream.flush(); // Force immediate send
-                    
-                    if (!isMuted.get()) {
-                        framesSent.addAndGet(read / 2);
-                    }
-                } else if (read < 0) {
-                    Log.w(TAG, "AudioRecord read error: " + read);
-                }
-            } catch (Exception e) {
+            AudioRecord recorder = audioRecord;
+            if (recorder == null) break;
+            int read = recorder.read(audioBuffer, 0, audioBuffer.length);
+            if (read < 0) {
                 if (isRunning.get()) {
-                    Log.e(TAG, "Capture loop error", e);
-                    sendError("Capture error: " + e.getMessage());
+                    signalFailure("AudioRecord read failed: " + read);
                 }
-                isRunning.set(false);
                 break;
             }
+            if (read == 0 || !isRunning.get()) continue;
+            if ((read & 1) != 0) {
+                signalFailure("AudioRecord returned a partial 16-bit sample");
+                break;
+            }
+            if (read > MAX_PAYLOAD_SIZE) {
+                signalFailure("AudioRecord chunk exceeds the protocol payload limit");
+                break;
+            }
+
+            int sequence = nextSequence.getAndIncrement();
+            byte[] pcm = Arrays.copyOf(audioBuffer, read);
+            if (isMuted.get()) Arrays.fill(pcm, (byte) 0);
+            byte[] frame = buildAudioFrame(sequence, pcm);
+            AudioPacket packet = new AudioPacket(sequence, read / 2, frame);
+            if (!audioQueue.offer(packet)) {
+                audioQueue.poll();
+                droppedAudioFrames.incrementAndGet();
+                if (!audioQueue.offer(packet)) {
+                    signalFailure("Could not queue captured audio");
+                    break;
+                }
+            }
         }
-        Log.i(TAG, "Capture loop ended");
+        Log.i(TAG, "Capture worker stopped");
     }
 
     private void networkLoop() {
-        // Keep connection alive, handle reconnection if needed
+        OutputStream stream = outputStream;
+        if (stream == null) {
+            signalFailure("Audio socket output stream is unavailable");
+            return;
+        }
         while (isRunning.get()) {
             try {
-                Thread.sleep(1000);
-                if (socket != null && socket.isClosed()) {
-                    Log.w(TAG, "Socket closed unexpectedly");
-                    isRunning.set(false);
+                AudioPacket packet = audioQueue.poll(100, TimeUnit.MILLISECONDS);
+                if (packet == null) continue;
+                if (pendingAcks.size() >= MAX_PENDING_ACKS) {
+                    signalFailure("OBS acknowledgements are not keeping up");
                     break;
                 }
-            } catch (InterruptedException ignored) {}
+
+                pendingAcks.put(packet.sequence, SystemClock.elapsedRealtimeNanos());
+                stream.write(packet.bytes);
+                stream.flush();
+                framesSent.addAndGet(packet.sampleFrames);
+            } catch (InterruptedException e) {
+                if (isRunning.get()) Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                if (isRunning.get()) signalFailure("Socket write failed: " + e.getMessage());
+                break;
+            }
+        }
+        Log.i(TAG, "Network worker stopped; dropped frames=" + droppedAudioFrames.get());
+    }
+
+    private void ackReaderLoop() {
+        Socket currentSocket = socket;
+        if (currentSocket == null) {
+            signalFailure("Audio socket is unavailable for acknowledgements");
+            return;
+        }
+        byte[] buffer = new byte[64 * 1024];
+        byte[] readBuffer = new byte[4096];
+        int buffered = 0;
+        try {
+            InputStream input = currentSocket.getInputStream();
+            while (isRunning.get()) {
+                try {
+                    int count = input.read(readBuffer);
+                    if (count < 0) throw new IOException("OBS closed the connection");
+                    if (count == 0) continue;
+                    if (count > buffer.length - buffered) {
+                        throw new IOException("OBS response buffer exceeded its limit");
+                    }
+                    System.arraycopy(readBuffer, 0, buffer, buffered, count);
+                    buffered += count;
+
+                    while (buffered >= HEADER_SIZE) {
+                        validateControlResponse(buffer, buffered);
+                        ByteBuffer header = ByteBuffer.wrap(buffer, 0, HEADER_SIZE)
+                            .order(ByteOrder.LITTLE_ENDIAN);
+                        int frameType = header.get(5) & 0xff;
+                        int sequence = header.getInt(8);
+                        Long sentAt = pendingAcks.remove(sequence);
+                        if (sentAt != null) {
+                            double rttMs =
+                                (SystemClock.elapsedRealtimeNanos() - sentAt) / 1_000_000.0;
+                            sendRtt(sequence, frameType, rttMs);
+                        }
+                        buffered -= HEADER_SIZE;
+                        System.arraycopy(buffer, HEADER_SIZE, buffer, 0, buffered);
+                    }
+                } catch (SocketTimeoutException timeout) {
+                    if (hasTimedOutAck()) break;
+                }
+            }
+        } catch (Exception e) {
+            if (isRunning.get()) signalFailure("OBS response read failed: " + e.getMessage());
+        }
+        Log.i(TAG, "ACK reader stopped");
+    }
+
+    private void validateControlResponse(byte[] bytes, int available) throws IOException {
+        if (bytes[0] != MAGIC[0] || bytes[1] != MAGIC[1] ||
+            bytes[2] != MAGIC[2] || bytes[3] != MAGIC[3]) {
+            throw new IOException("OBS response has invalid frame magic");
+        }
+        ByteBuffer header = ByteBuffer.wrap(bytes, 0, HEADER_SIZE)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        if ((header.get(4) & 0xff) != PROTOCOL_VERSION) {
+            throw new IOException("OBS response uses an unsupported protocol version");
+        }
+        int frameType = header.get(5) & 0xff;
+        if (frameType != ACK_FRAME && frameType != PONG_FRAME) {
+            throw new IOException("OBS sent an unexpected frame type: " + frameType);
+        }
+        if ((header.getShort(6) & 0xffff) != HEADER_SIZE) {
+            throw new IOException("OBS response has an invalid header size");
+        }
+        if (header.getInt(12) != 0 || header.getInt(16) != 0 ||
+            header.getShort(20) != 0 || header.getShort(22) != 0) {
+            throw new IOException("OBS control response contains payload or audio fields");
+        }
+        if (available < HEADER_SIZE) {
+            throw new IOException("OBS response header is incomplete");
         }
     }
 
-    private void buildPacket(int pcmLength) {
-        // Magic (4 bytes)
-        packetBuffer[0] = MAGIC[0];
-        packetBuffer[1] = MAGIC[1];
-        packetBuffer[2] = MAGIC[2];
-        packetBuffer[3] = MAGIC[3];
-        
-        // Sample rate (2 bytes, LE)
-        packetBuffer[4] = (byte)(SAMPLE_RATE & 0xFF);
-        packetBuffer[5] = (byte)((SAMPLE_RATE >> 8) & 0xFF);
-        
-        // Channels (2 bytes, LE)
-        packetBuffer[6] = 1;
-        packetBuffer[7] = 0;
-        
-        // Bit depth (2 bytes, LE)
-        packetBuffer[8] = 16;
-        packetBuffer[9] = 0;
-        
-        // Timestamp (8 bytes, LE) - microseconds since boot (monotonic clock, matches OBS steady_clock)
-        long nowUs = SystemClock.elapsedRealtimeNanos() / 1000L;
-        for (int i = 0; i < 8; i++) {
-            packetBuffer[10 + i] = (byte)((nowUs >> (i * 8)) & 0xFF);
+    private boolean hasTimedOutAck() {
+        long now = SystemClock.elapsedRealtimeNanos();
+        for (Map.Entry<Integer, Long> entry : pendingAcks.entrySet()) {
+            if (now - entry.getValue() > ACK_TIMEOUT_MS * 1_000_000L) {
+                signalFailure("Timed out waiting for an OBS acknowledgement");
+                return true;
+            }
         }
-        
-        // PCM data already in packetBuffer[18...] from audioRecord.read()
+        return false;
+    }
+
+    private void signalFailure(String message) {
+        if (!isRunning.compareAndSet(true, false)) return;
+        Log.e(TAG, message);
+        closeSocket();
+        AudioRecord recorder = audioRecord;
+        if (recorder != null) {
+            try {
+                recorder.stop();
+            } catch (IllegalStateException ignored) {
+                Log.w(TAG, "AudioRecord was already stopped");
+            }
+        }
+        if (failureReported.compareAndSet(false, true)) sendError(message);
     }
 
     @ReactMethod
     public void stopCapture(Promise promise) {
-        if (!isRunning.get()) {
-            promise.resolve("already_stopped");
+        if (!stopAndReleaseResources()) {
+            promise.reject("E_STOP_TIMEOUT", "Audio workers did not stop in time");
             return;
         }
+        framesSent.set(0);
+        Log.i(TAG, "Audio capture stopped");
+        promise.resolve("stopped");
+    }
 
-        // Signal threads to stop first
+    private synchronized boolean stopAndReleaseResources() {
         isRunning.set(false);
+        closeSocket();
 
-        // T20: Stop AudioRecord FIRST to unblock any blocking read() in captureLoop
-        if (audioRecord != null) {
-            try { audioRecord.stop(); } catch (Exception ignored) {}
-        }
-
-        // Interrupt threads to unblock any remaining blocking calls
-        if (captureThread != null) {
-            captureThread.interrupt();
-        }
-        if (networkThread != null) {
-            networkThread.interrupt();
-        }
-
-        // Wait for threads to finish before cleaning up resources
-        if (captureThread != null) {
+        AudioRecord recorder = audioRecord;
+        if (recorder != null) {
             try {
-                captureThread.join(5000); // wait up to 5 seconds
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.stop();
+                }
+            } catch (IllegalStateException e) {
+                Log.w(TAG, "AudioRecord stop failed", e);
             }
-            captureThread = null;
-        }
-        if (networkThread != null) {
-            try {
-                networkThread.join(5000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            networkThread = null;
         }
 
-        // Now clean up resources safely
-        if (audioRecord != null) {
-            try { audioRecord.release(); } catch (Exception ignored) {}
+        boolean captureStopped = joinWorker(captureThread);
+        boolean networkStopped = joinWorker(networkThread);
+        boolean ackReaderStopped = joinWorker(ackReaderThread);
+        if (!captureStopped || !networkStopped || !ackReaderStopped) {
+            return false;
+        }
+        captureThread = null;
+        networkThread = null;
+        ackReaderThread = null;
+
+        if (recorder != null) {
+            recorder.release();
             audioRecord = null;
         }
-
-        if (outputStream != null) {
-            try { outputStream.close(); } catch (Exception ignored) {}
+        OutputStream stream = outputStream;
+        outputStream = null;
+        if (stream != null) {
+            try {
+                stream.close();
+            } catch (IOException e) {
+                Log.w(TAG, "Closing audio output stream failed", e);
+            }
         }
-        if (socket != null) {
-            try { socket.close(); } catch (Exception ignored) {}
-        }
+        audioQueue.clear();
+        pendingAcks.clear();
+        socket = null;
+        return true;
+    }
 
-        framesSent.set(0);
-        Log.i(TAG, "Ultra-low latency capture STOPPED. Frames sent: " + framesSent.get());
-        promise.resolve("stopped");
+    private boolean joinWorker(Thread worker) {
+        if (worker == null || worker == Thread.currentThread()) return true;
+        worker.interrupt();
+        try {
+            worker.join(THREAD_STOP_TIMEOUT_MS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (worker.isAlive()) {
+            Log.e(TAG, "Worker failed to stop: " + worker.getName());
+            return false;
+        }
+        return true;
+    }
+
+    private void closeSocket() {
+        Socket current = socket;
+        socket = null;
+        if (current != null) {
+            try {
+                current.close();
+            } catch (IOException e) {
+                Log.w(TAG, "Closing audio socket failed", e);
+            }
+        }
+    }
+
+    @ReactMethod
+    public void testConnection(String host, int port, Promise promise) {
+        if (host == null || host.trim().isEmpty() || port < 1 || port > 65535) {
+            promise.reject("E_OBS_CONNECTION_TEST", "OBS host or port is invalid");
+            return;
+        }
+        Thread testThread = new Thread(() -> {
+            try (Socket testSocket = new Socket()) {
+                testSocket.setTcpNoDelay(true);
+                testSocket.setSoTimeout(CONNECT_TIMEOUT_MS);
+                testSocket.connect(
+                    new InetSocketAddress(host.trim(), port),
+                    CONNECT_TIMEOUT_MS
+                );
+                DataInputStream input = new DataInputStream(testSocket.getInputStream());
+                OutputStream output = testSocket.getOutputStream();
+                int sequence = 1;
+                long sentAt = SystemClock.elapsedRealtimeNanos();
+                output.write(buildControlFrame(PING_FRAME, sequence));
+                output.flush();
+
+                byte[] response = new byte[HEADER_SIZE];
+                input.readFully(response);
+                validateControlResponse(response, response.length);
+                ByteBuffer header = ByteBuffer.wrap(response).order(ByteOrder.LITTLE_ENDIAN);
+                if ((header.get(5) & 0xff) != PONG_FRAME ||
+                    header.getInt(8) != sequence) {
+                    throw new IOException("OBS returned a mismatched ping response");
+                }
+                double rttMs =
+                    (SystemClock.elapsedRealtimeNanos() - sentAt) / 1_000_000.0;
+                promise.resolve(rttMs);
+            } catch (Exception e) {
+                Log.w(TAG, "OBS connection test failed", e);
+                promise.reject("E_OBS_CONNECTION_TEST", e.getMessage(), e);
+            }
+        }, "OBS-Connection-Test");
+        testThread.start();
+    }
+
+    private byte[] buildAudioFrame(int sequence, byte[] pcm) {
+        ByteBuffer frame = ByteBuffer.allocate(HEADER_SIZE + pcm.length)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        writeHeader(frame, AUDIO_FRAME, sequence, pcm.length, true);
+        frame.put(pcm);
+        return frame.array();
+    }
+
+    private static byte[] buildControlFrame(int type, int sequence) {
+        ByteBuffer frame = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+        writeHeader(frame, type, sequence, 0, false);
+        return frame.array();
+    }
+
+    private static void writeHeader(
+        ByteBuffer buffer,
+        int type,
+        int sequence,
+        int payloadLength,
+        boolean audio
+    ) {
+        buffer.put(MAGIC);
+        buffer.put((byte) PROTOCOL_VERSION);
+        buffer.put((byte) type);
+        buffer.putShort((short) HEADER_SIZE);
+        buffer.putInt(sequence);
+        buffer.putInt(payloadLength);
+        if (audio) {
+            buffer.putInt(SAMPLE_RATE);
+            buffer.putShort((short) 1);
+            buffer.putShort((short) 16);
+        } else {
+            buffer.putInt(0);
+            buffer.putShort((short) 0);
+            buffer.putShort((short) 0);
+        }
+    }
+
+    private void sendRtt(int sequence, int frameType, double rttMs) {
+        WritableMap params = Arguments.createMap();
+        params.putInt("sequence", sequence);
+        params.putInt("frameType", frameType);
+        params.putDouble("rttMs", rttMs);
+        reactContext
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+            .emit("onRtt", params);
+    }
+
+    private void sendError(String message) {
+        WritableMap params = Arguments.createMap();
+        params.putString("message", message);
+        reactContext
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+            .emit("onAudioError", params);
     }
 
     @ReactMethod
@@ -333,31 +578,9 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
     @ReactMethod
     public void addListener(String eventName) {
-        // Required by NativeEventEmitter on the JS side
     }
 
     @ReactMethod
     public void removeListeners(double count) {
-        // Required by NativeEventEmitter on the JS side
-    }
-
-    private void cleanup() {
-        isRunning.set(false);
-        try {
-            if (audioRecord != null) { audioRecord.stop(); audioRecord.release(); }
-            if (outputStream != null) { outputStream.close(); }
-            if (socket != null) { socket.close(); }
-        } catch (Exception ignored) {}
-        audioRecord = null;
-        outputStream = null;
-        socket = null;
-    }
-
-    private void sendError(String message) {
-        WritableMap params = Arguments.createMap();
-        params.putString("message", message);
-        reactContext
-            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-            .emit("onAudioError", params);
     }
 }

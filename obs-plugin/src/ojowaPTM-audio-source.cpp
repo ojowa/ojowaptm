@@ -31,22 +31,27 @@
 #endif
 
 #include "ojowaPTM-audio-source.h"
+#include "ojowaPTM-protocol.h"
 #include <obs-module.h>
 #include <obs.h>
+#include <media-io/audio-io.h>
 #include <util/platform.h>
 #include <util/base.h>
 #include <util/dstr.h>
 #include <util/threading.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
-#include <thread>
-#include <mutex>
-#include <condition_variable>
-#include <vector>
 #include <cstring>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 // Required libobs module exports (obs_module_set_pointer / obs_module_ver).
 OBS_DECLARE_MODULE()
@@ -56,7 +61,7 @@ static const uint16_t DEFAULT_DISCOVERY_PORT = 8766;
 static const char *OBS_SOURCE_ID = "ojowaptm_audio_source";
 static const char *OBS_SOURCE_NAME = "ojowaPTM Microphone";
 
-static const uint8_t STREAM_MAGIC[4] = {0x4F, 0x50, 0x54, 0x4D}; // "OPTM"
+using namespace std::chrono_literals;
 
 struct ojowaptm_audio_data {
     obs_source_t *source;
@@ -65,39 +70,257 @@ struct ojowaptm_audio_data {
     std::atomic<bool> running{false};
 
     std::mutex queue_mutex;
-    std::condition_variable queue_cv;
-    std::mutex settings_mutex;   // T21: protects obs_source_update from net_thread races
-    std::vector<std::vector<uint8_t>> pcm_queue;
+    std::mutex settings_mutex;
 
-    uint32_t sample_rate = 48000;
-    uint32_t channels = 1;
-
-    std::vector<float> render_buffer;
+    struct QueuedAudio {
+        std::vector<int16_t> samples;
+        std::size_t offset = 0;
+        std::chrono::steady_clock::time_point received_at;
+    };
+    std::deque<QueuedAudio> pcm_queue;
+    std::size_t queued_samples = 0;
 
     // Connection status tracking
     std::atomic<bool> client_connected{false};
-    std::string connected_ip;
-    uint16_t listen_port = DEFAULT_OBS_PORT;
+    std::atomic<uint16_t> listen_port{DEFAULT_OBS_PORT};
+    std::atomic<uint16_t> bound_listen_port{0};
 
-    // Latency tracking
-    std::atomic<int> last_latency_ms{0};
+    std::atomic<uint32_t> queue_depth_ms{0};
+    std::atomic<uint32_t> queue_age_ms{0};
+    std::atomic<uint64_t> dropped_frames{0};
+    std::atomic<bool> unsupported_obs_format{false};
 };
 
 #ifdef _WIN32
+using socket_t = SOCKET;
+static const socket_t INVALID_SOCKET_T = INVALID_SOCKET;
+
 static int set_nonblocking(SOCKET fd) {
     u_long nonblocking = 1;
     return ioctlsocket(fd, FIONBIO, &nonblocking);
 }
+
+static int socket_error()
+{
+    return WSAGetLastError();
+}
+
+static bool socket_would_block(int error)
+{
+    return error == WSAEWOULDBLOCK;
+}
+
+static int socket_select(socket_t fd, fd_set *read_fds, fd_set *write_fds,
+                         timeval *timeout)
+{
+    UNUSED_PARAMETER(fd);
+    return select(0, read_fds, write_fds, nullptr, timeout);
+}
+
+static int socket_recv(socket_t fd, char *buffer, int size)
+{
+    return recv(fd, buffer, size, 0);
+}
+
+static int socket_send(socket_t fd, const char *buffer, int size)
+{
+    return send(fd, buffer, size, 0);
+}
 #else
+using socket_t = int;
+static const socket_t INVALID_SOCKET_T = -1;
+
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
+
+static int socket_error()
+{
+    return errno;
+}
+
+static bool socket_would_block(int error)
+{
+    return error == EWOULDBLOCK || error == EAGAIN;
+}
+
+static int socket_select(socket_t fd, fd_set *read_fds, fd_set *write_fds,
+                         timeval *timeout)
+{
+    return select(fd + 1, read_fds, write_fds, nullptr, timeout);
+}
+
+static int socket_recv(socket_t fd, char *buffer, int size)
+{
+    return static_cast<int>(recv(fd, buffer, static_cast<std::size_t>(size), 0));
+}
+
+static int socket_send(socket_t fd, const char *buffer, int size)
+{
+    return static_cast<int>(send(fd, buffer, static_cast<std::size_t>(size), 0));
+}
 #endif
+
+static bool send_all(socket_t fd, const uint8_t *bytes, std::size_t size,
+                     const std::atomic<bool> &running)
+{
+    std::size_t offset = 0;
+    while (offset < size && running.load()) {
+        fd_set write_fds;
+        FD_ZERO(&write_fds);
+        FD_SET(fd, &write_fds);
+        timeval timeout{};
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 200000;
+
+        const int ready = socket_select(fd, nullptr, &write_fds, &timeout);
+        if (ready == 0)
+            continue;
+        if (ready < 0) {
+            const int error = socket_error();
+            if (error == SOCK_EINTR)
+                continue;
+            return false;
+        }
+
+        const int sent = socket_send(
+            fd, reinterpret_cast<const char *>(bytes + offset),
+            static_cast<int>(size - offset));
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
+        }
+        if (sent < 0 && socket_would_block(socket_error()))
+            continue;
+        return false;
+    }
+    return offset == size;
+}
+
+static bool send_control_frame(socket_t fd, ojowaptm::FrameType type,
+                               uint32_t sequence,
+                               const std::atomic<bool> &running)
+{
+    ojowaptm::FrameHeader header;
+    header.type = type;
+    header.sequence = sequence;
+    std::array<uint8_t, ojowaptm::kHeaderSize> bytes{};
+    ojowaptm::encode_header(header, bytes);
+    return send_all(fd, bytes.data(), bytes.size(), running);
+}
+
+static void update_source_properties(ojowaptm_audio_data *data,
+                                     const char *listener_status,
+                                     const char *connection_status,
+                                     const char *connected_ip,
+                                     const char *listener_error)
+{
+    if (!data->source)
+        return;
+
+    std::lock_guard<std::mutex> lock(data->settings_mutex);
+    obs_data_t *settings = obs_source_get_settings(data->source);
+    obs_data_set_string(settings, "listener_status", listener_status);
+    obs_data_set_string(settings, "connection_status", connection_status);
+    obs_data_set_string(settings, "connected_ip", connected_ip);
+    obs_data_set_string(settings, "listener_error", listener_error);
+    obs_data_set_string(settings, "bound_port",
+                        std::to_string(data->bound_listen_port.load()).c_str());
+    obs_data_set_string(settings, "queue_depth_ms",
+                        std::to_string(data->queue_depth_ms.load()).c_str());
+    obs_data_set_string(settings, "queue_age_ms",
+                        std::to_string(data->queue_age_ms.load()).c_str());
+    obs_data_set_string(settings, "dropped_frames",
+                        std::to_string(data->dropped_frames.load()).c_str());
+    obs_data_set_string(
+        settings, "audio_status",
+        data->unsupported_obs_format.load()
+            ? "OBS output must be 48 kHz and have at most 8 channels"
+            : "s16le mono input at 48 kHz");
+    obs_source_update(data->source, settings);
+    obs_data_release(settings);
+}
+
+static bool enqueue_audio_frame(ojowaptm_audio_data *data,
+                               const ojowaptm::Frame &frame)
+{
+    ojowaptm_audio_data::QueuedAudio queued;
+    queued.samples.resize(frame.payload.size() / sizeof(int16_t));
+    for (std::size_t i = 0; i < queued.samples.size(); ++i) {
+        const uint16_t sample =
+            static_cast<uint16_t>(frame.payload[i * 2]) |
+            (static_cast<uint16_t>(frame.payload[i * 2 + 1]) << 8);
+        queued.samples[i] = static_cast<int16_t>(sample);
+    }
+    queued.received_at = std::chrono::steady_clock::now();
+
+    constexpr std::size_t max_queued_samples =
+        ojowaptm::kSampleRate * 250 / 1000;
+    std::lock_guard<std::mutex> lock(data->queue_mutex);
+    while (!data->pcm_queue.empty() &&
+           data->queued_samples + queued.samples.size() > max_queued_samples) {
+        const auto remaining = data->pcm_queue.front().samples.size() -
+                               data->pcm_queue.front().offset;
+        data->queued_samples -= remaining;
+        data->pcm_queue.pop_front();
+        data->dropped_frames.fetch_add(1);
+    }
+    if (queued.samples.size() > max_queued_samples)
+        return false;
+
+    data->queued_samples += queued.samples.size();
+    data->pcm_queue.push_back(std::move(queued));
+    data->queue_depth_ms.store(static_cast<uint32_t>(
+        data->queued_samples * 1000 / ojowaptm::kSampleRate));
+    return true;
+}
 
 static void *net_thread_proc(void *param);
 static std::string get_local_ip();
+
+static socket_t open_tcp_listener(uint16_t port)
+{
+#ifdef _WIN32
+    socket_t server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (server_fd == INVALID_SOCKET)
+        return INVALID_SOCKET_T;
+#else
+    socket_t server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0)
+        return INVALID_SOCKET_T;
+#endif
+
+    int option = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char *>(&option), sizeof(option));
+    if (set_nonblocking(server_fd) < 0) {
+        blog(LOG_ERROR, "ojowaPTM: failed to make listener nonblocking (err=%d)",
+             socket_error());
+        SOCK_CLOSE(server_fd);
+        return INVALID_SOCKET_T;
+    }
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_port = htons(port);
+    if (bind(server_fd, reinterpret_cast<sockaddr *>(&address),
+             sizeof(address)) < 0) {
+        blog(LOG_ERROR, "ojowaPTM: bind failed on port %u (err=%d)",
+             port, socket_error());
+        SOCK_CLOSE(server_fd);
+        return INVALID_SOCKET_T;
+    }
+    if (listen(server_fd, 1) < 0) {
+        blog(LOG_ERROR, "ojowaPTM: listen failed on port %u (err=%d)",
+             port, socket_error());
+        SOCK_CLOSE(server_fd);
+        return INVALID_SOCKET_T;
+    }
+    return server_fd;
+}
 
 static void *net_thread_proc(void *param) {
     ojowaptm_audio_data *data = static_cast<ojowaptm_audio_data *>(param);
@@ -106,252 +329,245 @@ static void *net_thread_proc(void *param) {
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
         blog(LOG_ERROR, "ojowaPTM: WSAStartup failed (err=%d)", SOCK_ERRNO);
+        update_source_properties(data, "Error", "Disconnected", "",
+                                 "Winsock initialization failed");
         return nullptr;
     }
 #endif
 
-    // Read port from settings (default DEFAULT_OBS_PORT)
-    data->listen_port = data->listen_port ? data->listen_port : DEFAULT_OBS_PORT;
-    uint16_t listen_port = data->listen_port;
-
-#ifdef _WIN32
-    SOCKET server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-#else
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-#endif
-#ifdef _WIN32
-    if (server_fd == INVALID_SOCKET) {
-#else
-    if (server_fd < 0) {
-#endif
-        blog(LOG_ERROR, "ojowaPTM: failed to create socket (err=%d)", SOCK_ERRNO);
-#ifdef _WIN32
-        WSACleanup();
-#endif
-        return nullptr;
-    }
-
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
-    set_nonblocking(server_fd);
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(listen_port);
-
-    if (bind(server_fd, (sockaddr *)&addr, sizeof(addr)) < 0) {
-        blog(LOG_ERROR, "ojowaPTM: bind failed on port %d (err=%d). Is another instance of OBS or another app using this port?", listen_port, SOCK_ERRNO);
-        SOCK_CLOSE(server_fd);
-#ifdef _WIN32
-        WSACleanup();
-#endif
-        return nullptr;
-    }
-
-    if (listen(server_fd, 1) < 0) {
-        blog(LOG_ERROR, "ojowaPTM: listen failed (err=%d)", SOCK_ERRNO);
-        SOCK_CLOSE(server_fd);
-#ifdef _WIN32
-        WSACleanup();
-#endif
-        return nullptr;
-    }
-
-    blog(LOG_INFO, "ojowaPTM: listening on port %d", listen_port);
-
-    std::string local_ip = get_local_ip();
-    blog(LOG_INFO, "ojowaPTM: OBS PC IP: %s", local_ip.c_str());
-
-    fd_set readfds;
-    timeval timeout;
+    socket_t server_fd = INVALID_SOCKET_T;
+    uint16_t bound_port = 0;
+    auto last_metrics_update = std::chrono::steady_clock::now();
 
     while (data->running.load()) {
-        FD_ZERO(&readfds);
-        FD_SET(server_fd, &readfds);
+        const uint16_t requested_port = data->listen_port.load();
+        if (server_fd == INVALID_SOCKET_T || requested_port != bound_port) {
+            if (server_fd != INVALID_SOCKET_T) {
+                SOCK_CLOSE(server_fd);
+                server_fd = INVALID_SOCKET_T;
+            }
+            bound_port = 0;
+            data->bound_listen_port.store(0);
+            update_source_properties(data, "Starting", "Disconnected", "", "");
+
+            server_fd = open_tcp_listener(requested_port);
+            if (server_fd == INVALID_SOCKET_T) {
+                update_source_properties(data, "Error", "Disconnected", "",
+                                         "Could not bind TCP listener; check port and firewall");
+                std::this_thread::sleep_for(500ms);
+                continue;
+            }
+
+            bound_port = requested_port;
+            data->bound_listen_port.store(bound_port);
+            blog(LOG_INFO, "ojowaPTM: listening on port %u", bound_port);
+            const std::string local_ip = get_local_ip();
+            blog(LOG_INFO, "ojowaPTM: OBS PC IP: %s", local_ip.c_str());
+            update_source_properties(data, "Listening", "Disconnected", "", "");
+        }
+
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(server_fd, &read_fds);
+        timeval timeout{};
         timeout.tv_sec = 0;
         timeout.tv_usec = 200000;
-
-        int activity = select((int)server_fd + 1, &readfds, nullptr, nullptr, &timeout);
-        if (activity < 0) {
-            if (SOCK_ERRNO == SOCK_EINTR) continue;
-            break;
+        const int ready = socket_select(server_fd, &read_fds, nullptr, &timeout);
+        if (ready < 0) {
+            const int error = socket_error();
+            if (error == SOCK_EINTR)
+                continue;
+            blog(LOG_ERROR, "ojowaPTM: listener select failed (err=%d)", error);
+            SOCK_CLOSE(server_fd);
+            server_fd = INVALID_SOCKET_T;
+            bound_port = 0;
+            data->bound_listen_port.store(0);
+            update_source_properties(data, "Error", "Disconnected", "",
+                                     "TCP listener select failed");
+            continue;
         }
-        if (activity == 0) continue;
+        if (ready == 0)
+            continue;
 
-        if (FD_ISSET(server_fd, &readfds)) {
-            SOCKET client_fd = accept(server_fd, nullptr, nullptr);
-            if (client_fd < 0 || client_fd == INVALID_SOCKET) {
-                int err = SOCK_ERRNO;
-                if (err != SOCK_EWOULDBLOCK && err != SOCK_EAGAIN && err != SOCK_EINTR) {
-                    blog(LOG_ERROR, "ojowaPTM: accept failed (err=%d)", err);
+        sockaddr_in client_address{};
+#ifdef _WIN32
+        int client_address_length = sizeof(client_address);
+#else
+        socklen_t client_address_length = sizeof(client_address);
+#endif
+        socket_t client_fd = accept(server_fd,
+                                    reinterpret_cast<sockaddr *>(&client_address),
+                                    &client_address_length);
+        if (client_fd == INVALID_SOCKET_T) {
+            const int error = socket_error();
+            if (!socket_would_block(error) && error != SOCK_EINTR)
+                blog(LOG_ERROR, "ojowaPTM: accept failed (err=%d)", error);
+            continue;
+        }
+        if (set_nonblocking(client_fd) < 0) {
+            blog(LOG_ERROR, "ojowaPTM: could not configure client socket (err=%d)",
+                 socket_error());
+            SOCK_CLOSE(client_fd);
+            continue;
+        }
+
+        char client_ip[INET_ADDRSTRLEN] = "unknown";
+        inet_ntop(AF_INET, &client_address.sin_addr, client_ip, sizeof(client_ip));
+        data->client_connected.store(true);
+        blog(LOG_INFO, "ojowaPTM: client connected from %s", client_ip);
+        update_source_properties(data, "Listening", "Connected", client_ip, "");
+
+        ojowaptm::FrameParser parser;
+        uint32_t previous_sequence = 0;
+        bool have_previous_sequence = false;
+        bool protocol_error = false;
+        char receive_buffer[4096];
+
+        auto last_client_activity = std::chrono::steady_clock::now();
+        while (data->running.load() && data->listen_port.load() == bound_port) {
+            fd_set client_read_fds;
+            FD_ZERO(&client_read_fds);
+            FD_SET(client_fd, &client_read_fds);
+            timeval client_timeout{};
+            client_timeout.tv_sec = 0;
+            client_timeout.tv_usec = 100000;
+            const int client_ready = socket_select(
+                client_fd, &client_read_fds, nullptr, &client_timeout);
+            if (client_ready < 0) {
+                const int error = socket_error();
+                if (error == SOCK_EINTR)
+                    continue;
+                blog(LOG_ERROR, "ojowaPTM: client select failed (err=%d)", error);
+                break;
+            }
+            if (client_ready == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_client_activity > 10s) {
+                    blog(LOG_INFO, "ojowaPTM: client %s timed out", client_ip);
+                    break;
+                }
+                if (now - last_metrics_update >= 1s) {
+                    update_source_properties(data, "Listening", "Connected",
+                                             client_ip, "");
+                    last_metrics_update = now;
                 }
                 continue;
             }
 
-            set_nonblocking(client_fd);
-            blog(LOG_INFO, "ojowaPTM: phone connected");
-
-            // Get client IP address
-            sockaddr_in client_addr{};
-#ifdef _WIN32
-            int client_addr_len = sizeof(client_addr);
-#else
-            socklen_t client_addr_len = sizeof(client_addr);
-#endif
-            getpeername(client_fd, (sockaddr *)&client_addr, &client_addr_len);
-            char client_ip[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
-            
-            // Update connection status
-            data->client_connected.store(true);
-            data->connected_ip = client_ip;
-            
-            // Update OBS source properties to show connection status (T21: thread-safe)
-            obs_source_t *source = data->source;
-            if (source) {
-                std::lock_guard<std::mutex> lock(data->settings_mutex);
-                obs_data_t *settings = obs_source_get_settings(source);
-                obs_data_set_string(settings, "connection_status", "Connected");
-                obs_data_set_string(settings, "connected_ip", client_ip);
-                obs_data_set_string(settings, "latency_ms", "0");
-                obs_source_update(source, settings);
-                obs_data_release(settings);
+            const int received = socket_recv(client_fd, receive_buffer,
+                                             sizeof(receive_buffer));
+            if (received == 0) {
+                blog(LOG_INFO, "ojowaPTM: client closed connection");
+                break;
             }
-            
-            blog(LOG_INFO, "ojowaPTM: phone connected from %s", client_ip);
+            if (received < 0) {
+                const int error = socket_error();
+                if (socket_would_block(error) || error == SOCK_EINTR)
+                    continue;
+                blog(LOG_ERROR, "ojowaPTM: recv failed (err=%d)", error);
+                break;
+            }
+            last_client_activity = std::chrono::steady_clock::now();
 
-            uint8_t header[18];
+            std::string parse_error;
+            if (!parser.append(reinterpret_cast<const uint8_t *>(receive_buffer),
+                               static_cast<std::size_t>(received), parse_error)) {
+                blog(LOG_WARNING, "ojowaPTM: invalid stream from %s: %s",
+                     client_ip, parse_error.c_str());
+                protocol_error = true;
+                break;
+            }
 
             while (data->running.load()) {
-                size_t header_offset = 0;
-                while (header_offset < 18 && data->running.load()) {
-                    fd_set r;
-                    FD_ZERO(&r);
-                    FD_SET(client_fd, &r);
-                    timeout.tv_sec = 0;
-                    timeout.tv_usec = 50000;  // 50ms for faster disconnect detection
-                    int sel = select((int)client_fd + 1, &r, nullptr, nullptr, &timeout);
-                    if (sel <= 0) continue;
-
-                    ssize_t n = recv(client_fd, reinterpret_cast<char *>(header + header_offset), static_cast<int>(18 - header_offset), 0);
-                    if (n <= 0) {
-                        int err = SOCK_ERRNO;
-                        if (err == SOCK_EWOULDBLOCK || err == SOCK_EAGAIN) continue;
-                        blog(LOG_ERROR, "ojowaPTM: header recv failed (err=%d)", err);
-                        goto disconnect;
-                    }
-                    header_offset += (size_t)n;
-                }
-                if (!data->running.load()) goto disconnect;
-
-                if (memcmp(header, STREAM_MAGIC, 4) != 0) {
-                    blog(LOG_WARNING, "ojowaPTM: bad magic from %s, disconnecting", client_ip);
-                    goto disconnect;
+                ojowaptm::Frame frame;
+                const auto result = parser.next(frame, parse_error);
+                if (result == ojowaptm::ParseResult::NeedMoreData)
+                    break;
+                if (result == ojowaptm::ParseResult::Invalid) {
+                    blog(LOG_WARNING, "ojowaPTM: invalid frame from %s: %s",
+                         client_ip, parse_error.c_str());
+                    protocol_error = true;
+                    break;
                 }
 
-                uint16_t sample_rate = header[4] | (header[5] << 8);
-                uint16_t channels = header[6] | (header[7] << 8);
-                uint16_t bit_depth = header[8] | (header[9] << 8);
-                // Timestamp at offset 10 (8 bytes = uint64 microseconds since epoch, little-endian)
-                uint64_t timestamp_us = (uint64_t)header[10] |
-                    ((uint64_t)header[11] << 8) |
-                    ((uint64_t)header[12] << 16) |
-                    ((uint64_t)header[13] << 24) |
-                    ((uint64_t)header[14] << 32) |
-                    ((uint64_t)header[15] << 40) |
-                    ((uint64_t)header[16] << 48) |
-                    ((uint64_t)header[17] << 56);
-
-                // T16: Validate sample rate before accepting stream
-                if (sample_rate != 48000 && sample_rate != 44100 && sample_rate != 16000) {
-                    blog(LOG_WARNING, "ojowaPTM: unsupported sample rate %u from %s, disconnecting", sample_rate, client_ip);
-                    goto disconnect;
-                }
-                data->sample_rate = sample_rate;
-                data->channels = channels;
-
-                // Calculate latency: current time - sent timestamp
-                // Use system_clock (wall-clock epoch) to match the phone's Date.now() timestamp
-                auto now = std::chrono::system_clock::now();
-                auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
-                int64_t latency_ms = (now_us - (int64_t)timestamp_us) / 1000;
-                if (latency_ms > 0 && latency_ms < 5000) { // sanity check
-                    blog(LOG_INFO, "ojowaPTM: latency %lld ms", (long long)latency_ms);
-                    data->last_latency_ms = (int)latency_ms;
-                    
-                    // Update OBS source properties with latency (throttled to ~1/sec)
-                    static int latency_update_counter = 0;
-                    if (++latency_update_counter >= 50) { // ~50 chunks/sec = 1 update/sec
-                        latency_update_counter = 0;
-                        obs_source_t *latency_src = data->source;
-                        if (latency_src) {
-                            std::lock_guard<std::mutex> lock(data->settings_mutex);
-                            obs_data_t *latency_settings = obs_source_get_settings(latency_src);
-                            obs_data_set_string(latency_settings, "latency_ms", std::to_string((int)latency_ms).c_str());
-                            obs_source_update(latency_src, latency_settings);
-                            obs_data_release(latency_settings);
-                        }
+                if (frame.header.type == ojowaptm::FrameType::Ping) {
+                    if (!send_control_frame(client_fd, ojowaptm::FrameType::Pong,
+                                            frame.header.sequence,
+                                            data->running)) {
+                        blog(LOG_WARNING, "ojowaPTM: failed to send PONG to %s",
+                             client_ip);
+                        protocol_error = true;
+                        break;
                     }
+                    continue;
                 }
 
-                uint8_t buf[4096];
-                while (data->running.load()) {
-                    fd_set r;
-                    FD_ZERO(&r);
-                    FD_SET(client_fd, &r);
-                    timeout.tv_sec = 0;
-                    timeout.tv_usec = 50000;  // 50ms for faster disconnect detection
-                    int sel = select((int)client_fd + 1, &r, nullptr, nullptr, &timeout);
-                    if (sel <= 0) continue;
+                if (frame.header.type != ojowaptm::FrameType::Audio) {
+                    blog(LOG_WARNING, "ojowaPTM: unexpected control frame from %s",
+                         client_ip);
+                    protocol_error = true;
+                    break;
+                }
 
-                    ssize_t n = recv(client_fd, reinterpret_cast<char *>(buf), static_cast<int>(sizeof(buf)), 0);
-                    if (n <= 0) {
-                        int err = SOCK_ERRNO;
-                        if (err == SOCK_EWOULDBLOCK || err == SOCK_EAGAIN) continue;
-                        blog(LOG_ERROR, "ojowaPTM: body recv failed (err=%d)", err);
-                        goto disconnect;
-                    }
+                if (have_previous_sequence &&
+                    frame.header.sequence != previous_sequence + 1) {
+                    blog(LOG_WARNING,
+                         "ojowaPTM: audio sequence discontinuity from %s "
+                         "(expected %u, received %u)",
+                         client_ip, previous_sequence + 1, frame.header.sequence);
+                }
+                previous_sequence = frame.header.sequence;
+                have_previous_sequence = true;
 
-                    std::vector<uint8_t> chunk;
-                    chunk.insert(chunk.end(), buf, buf + n);
-                    {
-                        std::lock_guard<std::mutex> lock(data->queue_mutex);
-                        // Drop oldest chunk if queue is too large to prevent unbounded memory growth
-                        if (data->pcm_queue.size() >= 200) {
-                            data->pcm_queue.erase(data->pcm_queue.begin());
-                            blog(LOG_WARNING, "ojowaPTM: PCM queue full, dropped oldest chunk");
-                        }
-                        data->pcm_queue.push_back(std::move(chunk));
-                    }
-                    data->queue_cv.notify_one();
+                if (!enqueue_audio_frame(data, frame)) {
+                    blog(LOG_WARNING, "ojowaPTM: audio frame rejected from %s",
+                         client_ip);
+                    protocol_error = true;
+                    break;
+                }
+                if (!send_control_frame(client_fd, ojowaptm::FrameType::Ack,
+                                        frame.header.sequence, data->running)) {
+                    blog(LOG_WARNING, "ojowaPTM: failed to acknowledge frame to %s",
+                         client_ip);
+                    protocol_error = true;
+                    break;
                 }
             }
-
-        disconnect:
-            SOCK_CLOSE(client_fd);
-            blog(LOG_INFO, "ojowaPTM: phone disconnected");
-            
-            // Update connection status
-            data->client_connected.store(false);
-            data->connected_ip.clear();
-            data->last_latency_ms = 0;
-            
-            // Update OBS source properties to show disconnected
-            obs_source_t *src = data->source;
-            if (src) {
-                std::lock_guard<std::mutex> lock(data->settings_mutex);
-                obs_data_t *settings = obs_source_get_settings(src);
-                obs_data_set_string(settings, "connection_status", "Disconnected");
-                obs_data_set_string(settings, "connected_ip", "");
-                obs_data_set_string(settings, "latency_ms", "0");
-                obs_source_update(src, settings);
-                obs_data_release(settings);
+            if (protocol_error)
+                break;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_metrics_update >= 1s) {
+                update_source_properties(data, "Listening", "Connected",
+                                         client_ip, "");
+                last_metrics_update = now;
             }
         }
+
+        if (parser.has_pending_data() && !protocol_error && data->running.load())
+            blog(LOG_WARNING, "ojowaPTM: client disconnected with an incomplete frame");
+
+        SOCK_CLOSE(client_fd);
+        data->client_connected.store(false);
+        {
+            std::lock_guard<std::mutex> lock(data->queue_mutex);
+            data->pcm_queue.clear();
+            data->queued_samples = 0;
+            data->queue_depth_ms.store(0);
+        }
+        data->queue_age_ms.store(0);
+
+        if (protocol_error)
+            update_source_properties(data, "Listening", "Protocol error", client_ip,
+                                     "Client sent an unsupported or malformed frame");
+        else
+            update_source_properties(data, "Listening", "Disconnected", "", "");
+        blog(LOG_INFO, "ojowaPTM: client disconnected");
     }
 
-    SOCK_CLOSE(server_fd);
+    if (server_fd != INVALID_SOCKET_T)
+        SOCK_CLOSE(server_fd);
+    data->bound_listen_port.store(0);
+    update_source_properties(data, "Stopped", "Disconnected", "", "");
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -410,9 +626,6 @@ static void *discovery_thread_proc(void *param) {
     blog(LOG_INFO, "ojowaPTM: discovery listening on port %d", DEFAULT_DISCOVERY_PORT);
 
     const char *DISCOVERY_MAGIC = "OPTM_DISCOVER";
-    const char *DISCOVERY_RESPONSE_MAGIC = "OPTM_DISC_RESP";
-    std::string local_ip = get_local_ip();
-
     fd_set readfds;
     timeval timeout;
     uint8_t buf[1024];
@@ -446,7 +659,9 @@ static void *discovery_thread_proc(void *param) {
                 memcmp(buf, DISCOVERY_MAGIC, strlen(DISCOVERY_MAGIC)) == 0) {
                 
                 // Send discovery response with actual listen_port from data
-                uint16_t port = data->listen_port ? data->listen_port : DEFAULT_OBS_PORT;
+                const uint16_t port = data->bound_listen_port.load();
+                if (port == 0)
+                    continue;
                 std::string response = std::string("OPTM_DISC_RESP|") + 
                     std::to_string(port) + "|" + "OBS Studio";
                 
@@ -600,21 +815,30 @@ static void *ojowaptm_audio_create(obs_data_t *settings, obs_source_t *source) {
     data->source = source;
     data->running.store(true);
 
-    // Load listen port from settings (default 8765)
-    if (obs_data_has_user_value(settings, "listen_port")) {
-        data->listen_port = static_cast<uint16_t>(obs_data_get_int(settings, "listen_port"));
+    obs_data_set_default_int(settings, "listen_port", DEFAULT_OBS_PORT);
+    const long long configured_port = obs_data_get_int(settings, "listen_port");
+    if (configured_port >= 1024 && configured_port <= 65535) {
+        data->listen_port.store(static_cast<uint16_t>(configured_port));
+    } else {
+        data->listen_port.store(DEFAULT_OBS_PORT);
+        blog(LOG_WARNING, "ojowaPTM: invalid configured port; using %u",
+             DEFAULT_OBS_PORT);
     }
+
+    std::string local_ip = get_local_ip();
+    obs_data_set_string(settings, "obs_pc_ip", local_ip.c_str());
+    obs_data_set_string(settings, "listener_status", "Starting");
+    obs_data_set_string(settings, "connection_status", "Disconnected");
+    obs_data_set_string(settings, "connected_ip", "");
+    obs_data_set_string(settings, "listener_error", "");
+    obs_data_set_string(settings, "bound_port", "0");
+    obs_data_set_string(settings, "queue_depth_ms", "0");
+    obs_data_set_string(settings, "queue_age_ms", "0");
+    obs_data_set_string(settings, "dropped_frames", "0");
+    obs_data_set_string(settings, "audio_status", "Waiting for audio");
 
     data->net_thread = new std::thread(net_thread_proc, data);
     data->discovery_thread = new std::thread(discovery_thread_proc, data);
-    
-    // Set the OBS PC IP address in the source settings
-    std::string local_ip = get_local_ip();
-    obs_data_t *source_settings = obs_source_get_settings(source);
-    obs_data_set_string(source_settings, "obs_pc_ip", local_ip.c_str());
-    obs_source_update(source, source_settings);
-    obs_data_release(source_settings);
-    
     return data;
 }
 
@@ -637,44 +861,80 @@ static bool ojowaptm_audio_render(void *data, uint64_t *ts_out,
                                    uint32_t mixers, size_t channels,
                                    size_t sample_rate) {
     auto *d = static_cast<ojowaptm_audio_data *>(data);
+    if (channels == 0 || channels > MAX_AUDIO_CHANNELS ||
+        sample_rate != ojowaptm::kSampleRate) {
+        d->unsupported_obs_format.store(true);
+        return false;
+    }
+    d->unsupported_obs_format.store(false);
+    if (mixers == 0)
+        return false;
 
-    std::vector<uint8_t> chunk;
+    std::array<std::array<float, AUDIO_OUTPUT_FRAMES>, MAX_AUDIO_CHANNELS>
+        output_samples{};
+    std::size_t written_frames = 0;
+    uint32_t queue_age_ms = 0;
     {
-        std::unique_lock<std::mutex> lock(d->queue_mutex);
-        if (!d->pcm_queue.empty()) {
-            chunk = std::move(d->pcm_queue.front());
-            d->pcm_queue.erase(d->pcm_queue.begin());
+        std::lock_guard<std::mutex> lock(d->queue_mutex);
+        while (written_frames < AUDIO_OUTPUT_FRAMES && !d->pcm_queue.empty()) {
+            auto &queued = d->pcm_queue.front();
+            if (written_frames == 0) {
+                const auto age = std::chrono::steady_clock::now() -
+                                 queued.received_at;
+                queue_age_ms = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(age)
+                        .count());
+            }
+
+            const std::size_t available = queued.samples.size() - queued.offset;
+            const std::size_t count = (std::min)(
+                available, AUDIO_OUTPUT_FRAMES - written_frames);
+            for (std::size_t i = 0; i < count; ++i) {
+                const float sample =
+                    queued.samples[queued.offset + i] / 32768.0f;
+                for (std::size_t channel = 0; channel < channels; ++channel)
+                    output_samples[channel][written_frames + i] = sample;
+            }
+
+            queued.offset += count;
+            written_frames += count;
+            d->queued_samples -= count;
+            if (queued.offset == queued.samples.size())
+                d->pcm_queue.pop_front();
+        }
+        d->queue_depth_ms.store(static_cast<uint32_t>(
+            d->queued_samples * 1000 / ojowaptm::kSampleRate));
+    }
+
+    d->queue_age_ms.store(queue_age_ms);
+    if (written_frames == 0)
+        return false;
+
+    for (std::size_t mix = 0; mix < MAX_AUDIO_MIXES; ++mix) {
+        if ((mixers & (1u << mix)) == 0)
+            continue;
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            float *destination = audio_output->output[mix].data[channel];
+            if (destination)
+                std::copy(output_samples[channel].begin(),
+                          output_samples[channel].end(), destination);
         }
     }
 
-    if (chunk.empty()) return true; // Output silence instead of dropping audio blocks
-
-    if (channels == 0) return false;
-    size_t frames = chunk.size() / (2 * channels);
-    if (frames == 0) return false;
-
-    const int16_t *s16 = reinterpret_cast<const int16_t *>(chunk.data());
-
-    // Reuse persistent render buffer so audio data stays valid
-    // after this callback returns (OBS reads from audio_output later).
-    d->render_buffer.resize(frames * channels);
-    float *samples = d->render_buffer.data();
-    for (size_t i = 0; i < frames * channels; i++) {
-        samples[i] = s16[i] / 32768.0f;
-    }
-
-    audio_output->output[0].data[0] = samples;
-
-    // Output timestamp for audio sync
-    if (ts_out) *ts_out = os_gettime_ns();
-
+    if (ts_out)
+        *ts_out = os_gettime_ns();
     return true;
 }
 
 static void ojowaptm_audio_update(void *data, obs_data_t *settings) {
     auto *d = static_cast<ojowaptm_audio_data *>(data);
     if (obs_data_has_user_value(settings, "listen_port")) {
-        d->listen_port = static_cast<uint16_t>(obs_data_get_int(settings, "listen_port"));
+        const long long port = obs_data_get_int(settings, "listen_port");
+        if (port < 1024 || port > 65535) {
+            blog(LOG_WARNING, "ojowaPTM: ignored invalid listen port %lld", port);
+            return;
+        }
+        d->listen_port.store(static_cast<uint16_t>(port));
     }
 }
 
@@ -686,19 +946,17 @@ static obs_properties_t *ojowaptm_audio_properties(void *data) {
     std::string local_ip = get_local_ip();
     obs_properties_add_text(props, "obs_pc_ip", "OBS PC IP Address", OBS_TEXT_INFO);
     
-    // Connection status display
+    obs_properties_add_text(props, "listener_status", "Listener Status", OBS_TEXT_INFO);
     obs_properties_add_text(props, "connection_status", "Connection Status", OBS_TEXT_INFO);
-    
-    // Connected phone IP display
     obs_properties_add_text(props, "connected_ip", "Connected Phone IP", OBS_TEXT_INFO);
-    
-    // Latency display (read-only)
-    obs_properties_add_text(props, "latency_ms", "Latency (ms)", OBS_TEXT_INFO);
-    
-    // Port configuration (default 8765)
+    obs_properties_add_text(props, "listener_error", "Listener Error", OBS_TEXT_INFO);
+    obs_properties_add_text(props, "bound_port", "Active TCP Port", OBS_TEXT_INFO);
+    obs_properties_add_text(props, "queue_depth_ms", "Audio Queue (ms)", OBS_TEXT_INFO);
+    obs_properties_add_text(props, "queue_age_ms", "Oldest Audio (ms)", OBS_TEXT_INFO);
+    obs_properties_add_text(props, "dropped_frames", "Dropped Audio Frames",
+                            OBS_TEXT_INFO);
+    obs_properties_add_text(props, "audio_status", "Audio Status", OBS_TEXT_INFO);
     obs_properties_add_int(props, "listen_port", "Listen Port", 1024, 65535, 1);
-    
-    // Device ID (for identification)
     obs_properties_add_text(props, "device_id", "Device ID", OBS_TEXT_DEFAULT);
     
     return props;

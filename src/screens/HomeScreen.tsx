@@ -99,6 +99,7 @@ export default function HomeScreen() {
     obshost: null,
     obsport: null,
     lastConnectedIP: null,
+    lastRttMs: null,
   });
   const [ipAddress, setIpAddress] = useState<string>('');
   const [audioSource, setAudioSource] = useState<AudioSource>('mic');
@@ -188,7 +189,7 @@ export default function HomeScreen() {
       }
     }
 
-    setState((prev) => ({ ...prev, error: null, isConnecting: true }));
+    setState((prev) => ({ ...prev, error: null, isConnecting: true, lastRttMs: null }));
 
     try {
       if (ultraLowLatency) {
@@ -240,13 +241,22 @@ export default function HomeScreen() {
   };
 
   const handleStateChange = useCallback(
-    ({ connected, error, errorType, nativeError }: {
+    ({ connected, error, errorType, nativeError, lastRttMs }: {
       connected: boolean;
       error: string | null;
-      errorType: StreamErrorType | null;
-      nativeError: string | null;
+      errorType?: StreamErrorType | null;
+      nativeError?: string | null;
+      lastRttMs?: number | null;
     }) => {
-      setState((prev) => ({ ...prev, isConnected: connected, error, errorType, nativeError, lastConnectedIP: connection.host }));
+      setState((prev) => ({
+        ...prev,
+        isConnected: connected,
+        error,
+        errorType: errorType ?? null,
+        nativeError: nativeError ?? null,
+        lastConnectedIP: connection.host,
+        lastRttMs: lastRttMs === undefined ? prev.lastRttMs : lastRttMs,
+      }));
       if (!connected) {
         setState((prev) => ({ ...prev, isStreaming: false }));
       }
@@ -301,13 +311,13 @@ export default function HomeScreen() {
     }
     setState((prev) => ({ ...prev, isConnecting: true }));
     try {
-      const connected = await UltraLowLatencyStreamService.connect(connection, handleStateChange);
-      if (connected) {
-        UltraLowLatencyStreamService.disconnect();
-        Alert.alert('Connection Test', 'Successfully connected to OBS!');
-      }
+      const rttMs = await UltraLowLatencyStreamService.testConnection(connection);
+      setState((prev) => ({ ...prev, lastRttMs: rttMs }));
+      Alert.alert('Connection Test', `OBS responded in ${rttMs.toFixed(1)} ms round-trip time.`);
     } catch (err) {
-      console.error('Connection test error:', err);
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Connection test error:', message);
+      Alert.alert('Connection Test Failed', message);
     } finally {
       setState((prev) => ({ ...prev, isConnecting: false }));
     }
@@ -475,7 +485,7 @@ export default function HomeScreen() {
           />
         </View>
         <Text style={styles.helpText}>
-          {ultraLowLatency ? 'Native-only: ~8-15ms latency' : 'Standard JS bridge: ~35-75ms latency'}
+          {ultraLowLatency ? 'Native audio capture path' : 'Standard JavaScript audio bridge'}
         </Text>
       </View>
 
