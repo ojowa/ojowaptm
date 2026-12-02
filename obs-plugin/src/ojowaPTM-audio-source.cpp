@@ -39,6 +39,7 @@
 #include <util/threading.h>
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
