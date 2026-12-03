@@ -215,7 +215,7 @@ public class AudioMicModule extends ReactContextBaseJavaModule {
         promise.resolve(null);
     }
 
-    @ReactMethod
+    @ReactMethod(isBlockingSynchronousMethod = true)
     public boolean isCapturing() {
         return isRunning.get();
     }

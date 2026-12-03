@@ -157,21 +157,10 @@ jobs:
       - name: Stage artifacts into publish folder
         run: |
           mkdir -p ci-output/apk/publish ci-output/apk-release/publish ci-output/aab/publish
-          # Debug APKs (split by architecture)
-          cp ${{ github.workspace }}/android/app/build/outputs/apk/debug/ojowaptm-arm64-v8a-debug.apk ci-output/apk/publish/ojowaptm-arm64-v8a-debug.apk 2>/dev/null || true
-          cp ${{ github.workspace }}/android/app/build/outputs/apk/debug/ojowaptm-armeabi-v7a-debug.apk ci-output/apk/publish/ojowaptm-armeabi-v7a-debug.apk 2>/dev/null || true
-          cp ${{ github.workspace }}/android/app/build/outputs/apk/debug/ojowaptm-x86-debug.apk ci-output/apk/publish/ojowaptm-x86-debug.apk 2>/dev/null || true
-          cp ${{ github.workspace }}/android/app/build/outputs/apk/debug/ojowaptm-x86_64-debug.apk ci-output/apk/publish/ojowaptm-x86_64-debug.apk 2>/dev/null || true
-          # Fallback to universal debug APK if split APKs not found
-          cp ${{ github.workspace }}/android/app/build/outputs/apk/debug/ojowaptm-debug.apk ci-output/apk/publish/ojowaptm-debug.apk 2>/dev/null || true
-          # Release APKs (split by architecture)
-          if [ -f ${{ github.workspace }}/android/app/build/outputs/apk/release/ojowaptm-arm64-v8a-release.apk ]; then
-            cp ${{ github.workspace }}/android/app/build/outputs/apk/release/ojowaptm-arm64-v8a-release.apk ci-output/apk-release/publish/
-            cp ${{ github.workspace }}/android/app/build/outputs/apk/release/ojowaptm-armeabi-v7a-release.apk ci-output/apk-release/publish/
-            cp ${{ github.workspace }}/android/app/build/outputs/apk/release/ojowaptm-x86-release.apk ci-output/apk-release/publish/
-            cp ${{ github.workspace }}/android/app/build/outputs/apk/release/ojowaptm-x86_64-release.apk ci-output/apk-release/publish/
+          cp ${{ github.workspace }}/android/app/build/outputs/apk/debug/ojowaptm-debug.apk ci-output/apk/publish/
+          if [ -f ${{ github.workspace }}/android/app/build/outputs/apk/release/ojowaptm-release.apk ]; then
+            cp ${{ github.workspace }}/android/app/build/outputs/apk/release/ojowaptm-release.apk ci-output/apk-release/publish/
           fi
-          # Release AAB
           if [ -f ${{ github.workspace }}/android/app/build/outputs/bundle/release/app-release.aab ]; then
             cp ${{ github.workspace }}/android/app/build/outputs/bundle/release/app-release.aab ci-output/aab/publish/
           fi
@@ -223,17 +212,18 @@ jobs:
           name: ojowaPTM-android-apk-release
           path: ./dist-release
 
-      - name: Stage signed APKs for release
+      - name: Download Android App Bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ojowaPTM-android-aab
+          path: ./dist-aab
+
+      - name: Stage Android release assets
         run: |
           mkdir -p dist
-          if [ -d dist-release ] && [ -n "$(find dist-release -name '*.apk' -print -quit)" ]; then
-            find dist-release -name '*.apk' -exec cp {} dist/ \;
-            echo "Using signed release APKs"
-          else
-            echo "No signed release APKs found" >&2
-            exit 1
-          fi
-          echo "=== APKs for release ==="
+          cp dist-release/publish/ojowaptm-release.apk dist/
+          cp dist-aab/publish/app-release.aab dist/ojowaptm-release.aab
+          echo "=== APK and AAB for release ==="
           ls -la dist/
 
       - name: Get release version
@@ -255,19 +245,17 @@ jobs:
             Phone as Mic for OBS — Android APK release.
 
             ### Installation
-            1. Download the appropriate APK for your device architecture:
-               - `ojowaptm-arm64-v8a-release.apk` - for modern 64-bit ARM devices (most phones)
-               - `ojowaptm-armeabi-v7a-release.apk` - for older 32-bit ARM devices
-               - `ojowaptm-x86_64-release.apk` - for x86_64 emulators
-               - `ojowaptm-x86-release.apk` - for x86 emulators
-            2. Install on your Android device (enable "Install from unknown sources" if needed)
-            3. Connect phone and PC to the same WiFi
-            4. Open the app, enter your OBS PC IP address, and tap START STREAMING
-            5. In OBS, add "ojowaPTM Microphone" as an audio source
+            1. Download `ojowaptm-release.apk` and install it on your Android device
+               (enable "Install from unknown sources" if needed).
+            2. Connect phone and PC to the same WiFi.
+            3. Open the app, enter your OBS PC IP address, and tap START STREAMING.
+            4. In OBS, add "ojowaPTM Microphone" as an audio source.
+
+            Google Play publishing uses `ojowaptm-release.aab`.
 
             ### Protocol
             Streams 48kHz s16le mono PCM over TCP port 8765 to the ojowaPTM OBS plugin.
-          files: dist/*.apk
+          files: dist/*
           draft: false
           prerelease: false
           fail_on_unmatched_files: true

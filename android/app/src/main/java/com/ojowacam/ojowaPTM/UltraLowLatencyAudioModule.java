@@ -576,7 +576,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             .emit("onAudioError", params);
     }
 
-    @ReactMethod
+    @ReactMethod(isBlockingSynchronousMethod = true)
     public boolean isCapturing() {
         return isRunning.get();
     }

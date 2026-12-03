@@ -91,10 +91,11 @@ npm test -- --runInBand
 npx tsc --noEmit
 ```
 
-The Android CI job also runs `:app:compileDebugJavaWithJavac` and builds the
-debug APK. The Windows OBS workflow builds the plugin and runs the protocol and
-audio-conversion CTest suites. Android APK filenames use the
-`ojowaptm-<abi>-<build-type>.apk` pattern.
+The Android CI job also runs `:app:compileDebugJavaWithJavac` and builds one
+universal debug APK (`ojowaptm-debug.apk`). Signed release builds produce one
+universal installable APK (`ojowaptm-release.apk`) and one Android App Bundle
+(`app-release.aab`). Play Store delivery from the AAB remains device-optimized.
+The Windows OBS workflow builds the plugin and runs its CTest suites.
 
 Debug builds do not need release signing credentials. For a local signed
 release, copy `android\key.properties.example` to `android\key.properties`,
@@ -108,7 +109,7 @@ protected repository secrets (`ANDROID_RELEASE_KEYSTORE_BASE64`,
 credentials are unavailable and never falls back to a debug APK.
 
 The previously used Android signing material was present in repository history.
-A replacement certificate is configured for app version 1.0.2 (version code 3).
+A replacement certificate is configured for app version 1.0.6 (version code 4).
 Because the app has been distributed as sideloaded APKs, existing installs
 signed with the previous certificate must be uninstalled before this build can
 be installed; uninstalling may remove local app data. Do not reuse the exposed

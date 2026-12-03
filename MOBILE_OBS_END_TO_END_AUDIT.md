@@ -559,9 +559,13 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 - Release builds work only when secure signing configuration is supplied.
 - Debug builds remain usable without release signing secrets.
 
-**Status:** A replacement RSA signing identity has been generated and validated locally. Its keystore and random passwords are stored only in ignored, current-user-protected local files; Gradle reads `android/key.properties`. Android release metadata is now version 1.0.2 / version code 3. The old local keystore was removed after the replacement APKs verified. All four ABI APKs built successfully and passed Android v2 signature verification. The app was distributed as sideloaded APKs, so users must uninstall builds signed by the previous certificate before installing this one; uninstalling may remove local app data. CI requires the new `ANDROID_RELEASE_*` secrets, which still need to be populated by the repository maintainer. The old signing material remains in Git history and must not be reused; repository-history cleanup and removal of any old remote secrets remain operational follow-ups.
+**Status:** A replacement RSA signing identity has been generated and validated locally. Its keystore and random passwords are stored only in ignored, current-user-protected local files; Gradle reads `android/key.properties`. Android release metadata is version 1.0.6 / version code 4. The old local keystore was removed after the replacement APKs verified. Earlier ABI APKs built successfully and passed Android v2 signature verification. The app was distributed as sideloaded APKs, so users must uninstall builds signed by the previous certificate before installing this one; uninstalling may remove local app data. Protected CI signing was confirmed by the successful v1.0.5 Android release workflow. The old signing material remains in Git history and must not be reused; repository-history cleanup and removal of any old remote secrets remain operational follow-ups.
 
-**APK naming:** Gradle now emits `ojowaptm-<abi>-<build-type>.apk`; the Android CI staging and release notes use the same names.
+**APK naming:** ABI-split APKs were used during this audit. Packaging has since
+been consolidated: Gradle now emits one universal APK per build type
+(`ojowaptm-debug.apk` / `ojowaptm-release.apk`) and one release Android App
+Bundle. Google Play can continue to generate device-optimized APK splits from
+the AAB.
 
 **Depends on:** none; can proceed independently.
 
