@@ -278,6 +278,27 @@ jobs:
           ctest --test-dir obs-plugin/build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Locate signtool.exe (Windows SDK)
+        if: env.WINDOWS_SIGNING_CERT != ''
+        shell: pwsh
+        run: |
+          $signtoolPaths = @(
+            "$env:ProgramFiles(x86)\Windows Kits\10\bin\*\x64\signtool.exe",
+            "$env:ProgramFiles(x86)\Windows Kits\10\bin\x64\signtool.exe",
+            "$env:ProgramFiles\Windows Kits\10\bin\*\x64\signtool.exe",
+            "$env:ProgramFiles\Windows Kits\10\bin\x64\signtool.exe"
+          )
+          $signtool = $null
+          foreach ($pattern in $signtoolPaths) {
+            $found = Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $signtool = $found.FullName; break }
+          }
+          if (-not $signtool) { throw 'signtool.exe not found in Windows SDK paths' }
+          Write-Host "Found signtool: $signtool"
+          $signtoolDir = Split-Path $signtool -Parent
+          Add-Content -Path $env:GITHUB_PATH -Value $signtoolDir
+          echo "SIGNTOOL_PATH=$signtool" >> $env:GITHUB_OUTPUT
+
       - name: Code sign Windows OBS Plugin (Authenticode)
         if: env.WINDOWS_SIGNING_CERT != ''
         env:
