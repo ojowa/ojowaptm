@@ -311,6 +311,20 @@ jobs:
         run: |
           $certPath = "$env:RUNNER_TEMP/ojowaptm-signing-cert.pfx"
           [System.IO.File]::WriteAllBytes($certPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT))
+          $signingCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $certPath,
+            $env:WINDOWS_SIGNING_CERT_PASSWORD,
+            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+          )
+          if ($signingCert.Subject -eq $signingCert.Issuer) {
+            $trustedCertPath = Join-Path $env:RUNNER_TEMP 'ojowaptm-signing-cert.cer'
+            [System.IO.File]::WriteAllBytes(
+              $trustedCertPath,
+              $signingCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+            )
+            Import-Certificate -FilePath $trustedCertPath -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+            Write-Host 'Temporarily trusted the self-signed certificate for verification on this runner.'
+          }
           $dllPath = Get-ChildItem -Path "obs-plugin/build" -Filter "ojowaPTM-obs.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $dllPath) { throw 'No OBS plugin DLL found to sign.' }
           & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /v $dllPath.FullName

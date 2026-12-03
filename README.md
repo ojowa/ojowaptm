@@ -108,6 +108,10 @@ The Windows OBS workflow builds the plugin and runs its CTest suites. When
 and verifies both the plugin DLL and MSI with SHA-256 Authenticode signatures
 and RFC 3161 timestamps. Without those secrets, the release artifacts are
 unsigned; OBS itself does not require plugin signatures.
+For a self-signed Windows certificate, CI temporarily trusts its public
+certificate on the runner to verify the artifacts. This does not make the
+signature trusted on users' computers; that requires a certificate issued by a
+trusted code-signing authority.
 
 Debug builds do not need release signing credentials. For a local signed
 release, copy `android\key.properties.example` to `android\key.properties`,
