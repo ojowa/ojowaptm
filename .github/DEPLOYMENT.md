@@ -23,7 +23,7 @@ File: `.github/workflows/obs-plugin-ci.yml`
 
 | Job | Runs on | Trigger | Description |
 |-----|---------|---------|-------------|
-| `build-windows` | `windows-2022` | push / PR / dispatch | Builds the plugin DLL and packages the MSI |
+| `build-windows` | `windows-2022` | push / PR / dispatch | Builds the plugin DLL, runs CTest, and packages the MSI |
 | `deploy-release` | `ubuntu-latest` | tag push / dispatch | Creates a GitHub Release with the MSI artifact |
 
 ### Triggers
@@ -31,6 +31,9 @@ File: `.github/workflows/obs-plugin-ci.yml`
 - **Push to `main`**: Builds the MSI and uploads it as a CI artifact (no release)
 - **Push a tag** (`refs/tags/v*`): Builds + deploys a GitHub Release
 - **workflow_dispatch**: Manual trigger with optional `tag_name` input
+
+The build job only has read permissions. Release creation receives write
+permission only in the `deploy-release` job.
 
 ## Local Development
 

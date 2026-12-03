@@ -44,6 +44,25 @@ Both Android sender paths now use protocol v1. The README's old-build warning ha
 - **Verification:** `npm test -- --runInBand` passes (2 suites, 12 tests); `tsc --noEmit` passes; Android `:app:compileDebugJavaWithJavac` succeeds; targeted ESLint reports no errors (three existing HomeScreen warnings remain). `npm audit --omit=dev` reports 10 dependency advisories, including critical `cross-spawn` and high `image-size`; no broad dependency upgrades were applied because some suggested fixes require a breaking React Native upgrade.
 - **Not yet verified:** No live phone-to-OBS session or forced network-stall test was performed. Native queue behavior, runtime failure cleanup, ping/PONG on-device, and actual RTT display still require Android/OBS integration testing. A successful ACK means the plugin validated and queued the audio frame, not that OBS has rendered it.
 
+## Phase 3 implementation status
+
+Phase 3 hardens lifecycle ownership, makes mute/source controls truthful, and reports fresh ACK-based RTT for both sender modes.
+
+- **Lifecycle and teardown:** HomeScreen now uses one idempotent cleanup operation for user stop, transport disconnect, startup/audio/native errors, and unmount. It invalidates stale async operations, resets stream state and metrics, closes both transports, and surfaces cleanup errors. Standard capture operations are serialized; Android AudioRecord uses a worker-owned recorder and stop waits for its thread to exit and release it. Native startup methods now resolve/reject promises instead of relying on a fixed delay.
+- **Mute and sources:** Standard mode reads mute from a ref and sends silence PCM while muted; low-latency mode applies the same mute state natively. Standard source changes serialize stop/source/restart. Low-latency source selection is passed to the native module; active-mode changes are explicitly rejected in the UI. Both Android modules now reject unknown source names, and `voice_recognition` maps to Android's `VOICE_RECOGNITION`.
+- **Metrics and UI:** Both transport callbacks deliver matching-ACK RTT into one typed metric state. Metric renders are throttled to at most four per second; the streaming screen shows no RTT before the first ACK and marks the last measured RTT stale after two seconds without one. Last-send age was removed. Backpressure warnings remain visible while connected.
+- **Focused tests:** Added tests for serialized start/stop, active source restart, and capture-start failure cleanup.
+- **Verification:** `npm test -- --runInBand` passes (3 suites, 15 tests); `tsc --noEmit` passes; Android `:app:compileDebugJavaWithJavac` succeeds; `git diff --check` passes. Targeted ESLint reports no errors (three existing HomeScreen warnings remain).
+- **Still requiring device verification:** No live Android/OBS run has confirmed repeated physical start/stop cycles, hardware source routing, mute audibility, or unplugged/network-stall behavior. Those checks require a phone and active OBS plugin.
+
+## Phase 4 implementation status
+
+- **Discovery ownership:** Each native scan now owns its UDP socket, worker future, cancellation flag, and scan ID. Scans execute serially; cancellation closes only the matching scan. HomeScreen owns and removes the exact event subscriptions and timeout, ignores stale scan IDs, validates IPv4/port/response fields, and offers an explicit cancel action. Empty scans show a listener/firewall message distinct from malformed-response errors.
+- **Reconnect behavior:** Wi-Fi retries now share one connection session and retry budget across all attempts. There are up to 10 retries with increasing 1–10 second delays. Explicit stop cancels the retry timer and resolves a pending connect; socket callbacks are guarded by session and socket identity. The UI shows retry progress and permits cancelling an initial connection or stopping a live reconnect.
+- **Port behavior:** The plugin already rebinds when `listen_port` changes. It clears the advertised bound port before rebinding, sets it only after a successful bind, clears it on failure, and discovery skips responses while the bound port is zero. README now documents the live rebind, active port, discovery/TCP firewall ports, and retry/cancel behavior.
+- **Verification:** `npm test -- --runInBand` passes (4 suites, 20 tests), including retry exhaustion, budget preservation across successful retry, explicit and reentrant cancellation, and stale socket close. `tsc --noEmit`, Android `:app:compileDebugJavaWithJavac`, and `git diff --check` pass. Targeted ESLint reports no errors (three existing HomeScreen warnings remain).
+- **Still requiring device verification:** UDP broadcast discovery, real firewall outcomes, and OBS listener rebind behavior have not been tested with a phone and running OBS instance.
+
 ## Severity guide
 
 - **P1 — High:** Likely to block setup, corrupt/lose audio, misreport important state, or violate an expected control such as mute.
@@ -388,6 +407,8 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 **Depends on:** Tasks 2.1 and 2.2.
 
+**Status:** Implemented. Android and JS lifecycle operations are serialized/awaited, teardown is centralized and idempotent, and stale operations cannot restore streaming state. Android compile and targeted lifecycle tests pass; repeated device start/stop and forced-disconnect checks remain outstanding.
+
 #### Task 3.2 — Fix mute, audio source, and stream-screen controls
 
 **Files:** [HomeScreen.tsx](./src/screens/HomeScreen.tsx), [StreamingScreen.tsx](./src/screens/StreamingScreen.tsx), [AudioCaptureService.ts](./src/services/AudioCaptureService.ts), [UltraLowLatencyStreamService.ts](./src/services/UltraLowLatencyStreamService.ts), both native audio modules.
@@ -407,6 +428,8 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 - Each source selection either applies to the active recorder or presents an explicit unsupported/error result.
 
 **Depends on:** Task 3.1.
+
+**Status:** Implemented. Standard mode sends silence while muted; native mode uses the native mute flag. Standard source changes restart capture, while low-latency mode reports that a stop/restart is required. Native source mappings and invalid-source handling are explicit. Physical mute/source behavior has not been verified.
 
 #### Task 3.3 — Implement honest latency and connection UI
 
@@ -429,6 +452,8 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 **Depends on:** Tasks 2.1, 2.2, and 3.1.
 
+**Status:** Implemented. Both modes feed typed matching-ACK RTT and monotonic last-ACK time; UI updates are throttled and RTT becomes visibly stale after two seconds. Unit/build checks pass; live RTT freshness against OBS has not been exercised.
+
 ### Phase 4 — Repair discovery, retry, and configuration behavior
 
 #### Task 4.1 — Make discovery scan lifecycle single-owner
@@ -449,6 +474,8 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 **Depends on:** Task 1.3.
 
+**Status:** Implemented. Native scans are single-owner and ID-scoped; JS subscriptions/timeouts are per-scan and canceled on completion, explicit cancel, replacement, or unmount. Response port and format validation distinguish malformed replies from no listener/firewall responses. Android compilation passes; live UDP integration remains outstanding.
+
 #### Task 4.2 — Correct reconnect and port reconfiguration
 
 **Files:** [WiFiStreamService.ts](./src/services/WiFiStreamService.ts), [HomeScreen.tsx](./src/screens/HomeScreen.tsx), [ojowaPTM-audio-source.cpp](./obs-plugin/src/ojowaPTM-audio-source.cpp).
@@ -468,6 +495,8 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 **Depends on:** Tasks 1.3 and 3.1.
 
+**Status:** Implemented. Retry counters persist across scheduled retries and successful reconnects, use a 10-retry cap with a 10-second delay cap, and are canceled on disconnect. Session/socket identity suppresses stale callbacks. UI exposes retry progress and cancel/stop. Plugin live rebind/actual-bound-port discovery behavior was verified by code inspection; no live OBS port-change test was run.
+
 ### Phase 5 — Tests, build gates, documentation, and release
 
 #### Task 5.1 — Establish runnable project checks
@@ -476,17 +505,20 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 **Implementation:**
 
-- Restore/install the repository's intended Jest test dependency and align the test script/configuration with the checked-in tests.
-- Fix test imports that point to nonexistent paths and ensure Jest globals have types where TypeScript includes test files.
-- Add protocol codec/parser tests, mobile state/lifecycle tests, retry/timeout tests, and source conversion tests for the plugin.
-- Resolve the known TypeScript errors in callback types, `AudioSource`, latency metrics, and style values. Avoid changing unrelated behavior.
-- Add a CI gate for tests, TypeScript, Android compile, and Windows OBS plugin build.
+- Use the checked-in lockfile for CI installs and run Jest, TypeScript, and Android Java compilation as required checks.
+- Keep protocol codec/parser, mobile lifecycle, retry/timeout, and source conversion behavior covered by focused tests.
+- Build the Windows OBS plugin from the workflow's clean checkout, then run CTest against protocol and audio-conversion targets.
+- Keep TypeScript errors resolved for callback types, `AudioSource`, latency metrics, and style values.
 
 **Acceptance criteria:**
 
 - `npm test -- --runInBand` runs the intended test suite successfully.
 - `tsc --noEmit` completes without errors.
 - Android Java compilation and Windows OBS plugin build pass from a clean checkout/configuration.
+
+**Status:** Implemented. Android CI uses `npm ci --legacy-peer-deps`, runs Jest and TypeScript checks, and compiles Android Java before producing the debug APK. The Windows OBS workflow builds the plugin from a fresh checkout and runs CTest. The plugin's production s16le decode/normalization/mono-to-planar conversion is shared with focused tests. Hosted GitHub Actions was not executed in this session.
+
+**Validation:** `npm test -- --runInBand` passed (4 suites, 20 tests); `npx tsc --noEmit` passed; `:app:compileDebugJavaWithJavac` passed; the Windows plugin DLL built locally and CTest passed (2/2). The release-signing validation task rejects missing credentials and is present in the `assembleRelease` task graph. Both workflow YAML files parsed successfully. ESLint reported 0 errors and 3 existing HomeScreen warnings. GitHub-hosted CI itself was not run, and the local plugin build reused the available OBS source/build tree rather than a clean checkout.
 
 **Depends on:** Phases 1–4; test scaffolding may start in parallel with Task 0.1.
 
@@ -507,6 +539,8 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 - A new user can install the plugin, create/configure the source, discover/connect from the phone, and stop streaming by following the README alone.
 - The README protocol matches golden-byte tests and production code.
 
+**Status:** Implemented. README now documents setup order, active OBS listeners/discovery, protocol-v1 framing, ACK/RTT semantics, queue behavior, ports/firewall, the unauthenticated transport warning, test commands, and release-signing setup.
+
 **Depends on:** Tasks 0.1, 1.3, and 3.3.
 
 #### Task 5.3 — Remove release signing secrets from source configuration
@@ -524,6 +558,10 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 - Repository source and build logs contain no signing passwords.
 - Release builds work only when secure signing configuration is supplied.
 - Debug builds remain usable without release signing secrets.
+
+**Status:** A replacement RSA signing identity has been generated and validated locally. Its keystore and random passwords are stored only in ignored, current-user-protected local files; Gradle reads `android/key.properties`. Android release metadata is now version 1.0.2 / version code 3. The old local keystore was removed after the replacement APKs verified. All four ABI APKs built successfully and passed Android v2 signature verification. The app was distributed as sideloaded APKs, so users must uninstall builds signed by the previous certificate before installing this one; uninstalling may remove local app data. CI requires the new `ANDROID_RELEASE_*` secrets, which still need to be populated by the repository maintainer. The old signing material remains in Git history and must not be reused; repository-history cleanup and removal of any old remote secrets remain operational follow-ups.
+
+**APK naming:** Gradle now emits `ojowaptm-<abi>-<build-type>.apk`; the Android CI staging and release notes use the same names.
 
 **Depends on:** none; can proceed independently.
 

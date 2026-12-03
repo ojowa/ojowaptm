@@ -100,7 +100,11 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void setAudioSource(String source) {
+    public synchronized void setAudioSource(String source, Promise promise) {
+        if (isRunning.get()) {
+            promise.reject("E_AUDIO_SOURCE_ACTIVE", "Stop audio capture before changing its source");
+            return;
+        }
         switch (source) {
             case "jack":
             case "voice_communication":
@@ -116,11 +120,14 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
                 selectedAudioSource = MediaRecorder.AudioSource.CAMCORDER;
                 break;
             case "mic":
-            default:
                 selectedAudioSource = MediaRecorder.AudioSource.MIC;
                 break;
+            default:
+                promise.reject("E_AUDIO_SOURCE", "Unsupported audio source: " + source);
+                return;
         }
         Log.i(TAG, "Audio source set to: " + source);
+        promise.resolve(null);
     }
 
     @ReactMethod
@@ -137,17 +144,20 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public synchronized void startCapture() {
+    public synchronized void startCapture(Promise promise) {
         if (isRunning.get()) {
             Log.w(TAG, "Already running");
+            promise.resolve(null);
             return;
         }
         if (serverHost.isEmpty() || serverPort < 1 || serverPort > 65535) {
             sendError("Server host or port is invalid");
+            promise.reject("E_AUDIO_CONFIG", "Server host or port is invalid");
             return;
         }
         if (!stopAndReleaseResources()) {
             sendError("Previous audio workers did not stop");
+            promise.reject("E_AUDIO_BUSY", "Previous audio workers did not stop");
             return;
         }
 
@@ -203,13 +213,14 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             networkThread = new Thread(this::networkLoop, "UltraLowLatency-Network");
             ackReaderThread = new Thread(this::ackReaderLoop, "UltraLowLatency-ACK");
             captureThread = new Thread(
-                () -> captureLoop(new byte[chunkBytes]),
+                () -> captureLoop(recorder, new byte[chunkBytes]),
                 "UltraLowLatency-Capture"
             );
             networkThread.start();
             ackReaderThread.start();
             captureThread.start();
             Log.i(TAG, "Protocol v1 audio streaming started");
+            promise.resolve(null);
         } catch (Exception e) {
             isRunning.set(false);
             stopAndReleaseResources();
@@ -217,13 +228,12 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
                 ": " + e.getMessage();
             Log.e(TAG, message, e);
             sendError(message);
+            promise.reject("E_AUDIO_START", message, e);
         }
     }
 
-    private void captureLoop(byte[] audioBuffer) {
+    private void captureLoop(AudioRecord recorder, byte[] audioBuffer) {
         while (isRunning.get()) {
-            AudioRecord recorder = audioRecord;
-            if (recorder == null) break;
             int read = recorder.read(audioBuffer, 0, audioBuffer.length);
             if (read < 0) {
                 if (isRunning.get()) {

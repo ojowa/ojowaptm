@@ -15,10 +15,19 @@ export interface AudioConfig {
 
 export type StreamErrorType = 'network' | 'audio' | 'config' | 'unknown';
 
+export interface StreamMetrics {
+  rttMs: number | null;
+  lastAckAtMonotonicMs: number | null;
+}
+
 export interface StreamState {
   isConnected: boolean;
   isStreaming: boolean;
   isConnecting: boolean;
+  isStopping: boolean;
+  isReconnecting: boolean;
+  retryAttempt: number | null;
+  retryLimit: number;
   isMuted: boolean;
   level: number;           // 0..1 RMS
   error: string | null;
@@ -27,7 +36,7 @@ export interface StreamState {
   obshost: string | null;
   obsport: number | null;
   lastConnectedIP: string | null;
-  lastRttMs: number | null;
+  metrics: StreamMetrics;
 }
 
 export interface ObsConnection {
@@ -54,7 +63,7 @@ export const AUDIO_SOURCE_OPTIONS: { value: AudioSource; label: string }[] = [
   { value: 'mic', label: 'Built-in Mic' },
   { value: 'jack', label: 'Headset Jack / Wired Mic' },
   { value: 'default', label: 'Default' },
-  { value: 'voice_communication', label: 'Voice Call' },
+  { value: 'voice_communication', label: 'Voice Communication' },
   { value: 'voice_recognition', label: 'Voice Recognition' },
   { value: 'camcorder', label: 'Camcorder' },
 ];

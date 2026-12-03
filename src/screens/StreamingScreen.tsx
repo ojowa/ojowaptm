@@ -3,7 +3,7 @@
  * Shows real-time meters, OBS round-trip time, and stop/mute controls.
  */
 
-import React, { useEffect, useCallback } from 'react';
+import React, { useEffect, useCallback, useState } from 'react';
 import {
   StyleSheet,
   Text,
@@ -11,20 +11,13 @@ import {
   TouchableOpacity,
   Switch,
   ScrollView,
-  ActivityIndicator,
-  Alert,
   StatusBar,
-  Platform,
 } from 'react-native';
-import { AudioCaptureService } from '../services/AudioCaptureService';
-import { WiFiStreamService } from '../services/WiFiStreamService';
-import { UltraLowLatencyStreamService } from '../services/UltraLowLatencyStreamService';
-import type { AudioConfig, AudioSource, ObsConnection, StreamState } from '../types';
-import { AUDIO_SOURCE_OPTIONS, DEFAULT_AUDIO_CONFIG, DEFAULT_OBS_PORT } from '../types';
-import { baseStyles, statusBadgeStyles } from '../styles/common';
+import type { AudioSource, ObsConnection, StreamState } from '../types';
+import { AUDIO_SOURCE_OPTIONS } from '../types';
+import { monotonicNowMs } from '../services/ObsProtocol';
 
 type StreamingScreenProps = {
-  config: AudioConfig;
   connection: ObsConnection;
   state: StreamState;
   ultraLowLatency: boolean;
@@ -34,11 +27,11 @@ type StreamingScreenProps = {
   onToggleUltraLowLatency: (value: boolean) => void;
   onUpdateAudioSource: (source: AudioSource) => void;
   audioSource: AudioSource;
-  lastSendTime: number;
 };
 
+const RTT_STALE_AFTER_MS = 2000;
+
 export default function StreamingScreen({
-  config,
   connection,
   state,
   ultraLowLatency,
@@ -48,13 +41,25 @@ export default function StreamingScreen({
   onToggleUltraLowLatency,
   onUpdateAudioSource,
   audioSource,
-  lastSendTime,
 }: StreamingScreenProps) {
+  const [now, setNow] = useState(monotonicNowMs());
   const levelWidth = `${state.level * 100}%` as `${number}%`;
-  const rttWidth = `${Math.min((state.lastRttMs ?? 0) / 100, 1) * 100}%` as `${number}%`;
+  const rttMs = state.metrics.rttMs;
+  const lastAckAtMs = state.metrics.lastAckAtMonotonicMs;
+  const lastAckAgeMs = lastAckAtMs === null ? null : Math.max(0, now - lastAckAtMs);
+  const hasFreshRtt = state.isConnected
+    && rttMs !== null
+    && lastAckAgeMs !== null
+    && lastAckAgeMs <= RTT_STALE_AFTER_MS;
+  const rttWidth = `${hasFreshRtt ? Math.min((rttMs ?? 0) / 100, 1) * 100 : 0}%` as `${number}%`;
   const handleStop = useCallback(() => {
     onStop();
   }, [onStop]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(monotonicNowMs()), 500);
+    return () => clearInterval(timer);
+  }, []);
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -70,8 +75,14 @@ export default function StreamingScreen({
       <View style={styles.card}>
         <View style={styles.statusRow}>
           <Text style={styles.sectionTitle}>Connection</Text>
-          <View style={[styles.statusBadge, styles.statusStreaming]}>
-            <Text style={styles.statusText}>STREAMING</Text>
+          <View style={[styles.statusBadge, state.isConnected ? styles.statusStreaming : styles.statusConnecting]}>
+            <Text style={styles.statusText}>
+              {state.isConnected
+                ? 'STREAMING'
+                : state.isReconnecting
+                  ? `RECONNECTING ${state.retryAttempt ?? 0}/${state.retryLimit}`
+                  : 'DISCONNECTED'}
+            </Text>
           </View>
         </View>
         <View style={styles.infoRow}>
@@ -86,11 +97,19 @@ export default function StreamingScreen({
 
       {/* Main Controls */}
       <View style={styles.controls}>
-        <TouchableOpacity style={[styles.button, styles.buttonLive]} onPress={handleStop}>
+        <TouchableOpacity
+          style={[styles.button, styles.buttonLive]}
+          onPress={handleStop}
+          disabled={state.isStopping}
+        >
           <Text style={styles.buttonText}>STOP STREAMING</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.muteButton} onPress={onToggleMute}>
+        <TouchableOpacity
+          style={styles.muteButton}
+          onPress={onToggleMute}
+          disabled={!state.isConnected || state.isStopping}
+        >
           <Text style={[styles.muteText, state.isMuted && styles.muteTextActive]}>
             {state.isMuted ? 'UNMUTE' : 'MUTE MIC'}
           </Text>
@@ -112,7 +131,7 @@ export default function StreamingScreen({
         <View style={styles.meterHeader}>
           <Text style={styles.sectionTitle}>OBS round-trip time</Text>
           <Text style={styles.levelText}>
-            {state.lastRttMs !== null ? `${state.lastRttMs.toFixed(1)} ms` : '—'}
+            {rttMs === null ? '—' : `${rttMs.toFixed(1)} ms${hasFreshRtt ? '' : ' · stale'}`}
           </Text>
         </View>
         <View style={styles.meterTrack}>
@@ -124,11 +143,11 @@ export default function StreamingScreen({
           />
         </View>
         <Text style={styles.latencyDetail}>
-          {state.lastRttMs !== null
-            ? 'Measured from an audio frame sent to its matching OBS acknowledgement.'
-            : lastSendTime > 0
-              ? `Last audio frame sent ${Date.now() - lastSendTime} ms ago; waiting for OBS acknowledgement.`
-              : 'Waiting for the first OBS acknowledgement.'}
+          {lastAckAgeMs === null
+            ? 'Waiting for the first OBS acknowledgement.'
+            : hasFreshRtt
+              ? `Measured from a sent frame to its matching OBS acknowledgement; last ACK ${Math.round(lastAckAgeMs)} ms ago.`
+              : `No OBS acknowledgement for ${Math.round(lastAckAgeMs)} ms. RTT is stale.`}
         </Text>
       </View>
 
@@ -165,6 +184,12 @@ export default function StreamingScreen({
           ))}
         </View>
       </View>
+
+      {state.error && (
+        <View style={styles.warningCard}>
+          <Text style={styles.warningText}>{state.error}</Text>
+        </View>
+      )}
     </ScrollView>
   );
 }
@@ -218,6 +243,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#1a3d2e',
     borderWidth: 1,
     borderColor: '#30d158',
+  },
+  statusConnecting: {
+    backgroundColor: '#3d321a',
+    borderWidth: 1,
+    borderColor: '#ff9f0a',
   },
   statusText: {
     fontSize: 12,
@@ -312,6 +342,18 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#8e93a0',
     marginTop: 6,
+  },
+  warningCard: {
+    backgroundColor: '#3d321a',
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: '#ff9f0a',
+  },
+  warningText: {
+    color: '#ffd60a',
+    fontSize: 13,
   },
   sectionTitle: {
     fontSize: 12,

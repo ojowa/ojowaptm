@@ -31,6 +31,7 @@
 #endif
 
 #include "ojowaPTM-audio-source.h"
+#include "ojowaPTM-audio-conversion.h"
 #include "ojowaPTM-protocol.h"
 #include <obs-module.h>
 #include <obs.h>
@@ -248,12 +249,9 @@ static bool enqueue_audio_frame(ojowaptm_audio_data *data,
 {
     ojowaptm_audio_data::QueuedAudio queued;
     queued.samples.resize(frame.payload.size() / sizeof(int16_t));
-    for (std::size_t i = 0; i < queued.samples.size(); ++i) {
-        const uint16_t sample =
-            static_cast<uint16_t>(frame.payload[i * 2]) |
-            (static_cast<uint16_t>(frame.payload[i * 2 + 1]) << 8);
-        queued.samples[i] = static_cast<int16_t>(sample);
-    }
+    for (std::size_t i = 0; i < queued.samples.size(); ++i)
+        queued.samples[i] =
+            ojowaptm::decode_s16le_sample(frame.payload.data() + i * 2);
     queued.received_at = std::chrono::steady_clock::now();
 
     constexpr std::size_t max_queued_samples =
@@ -889,12 +887,13 @@ static bool ojowaptm_audio_render(void *data, uint64_t *ts_out,
             const std::size_t available = queued.samples.size() - queued.offset;
             const std::size_t count = (std::min)(
                 available, AUDIO_OUTPUT_FRAMES - written_frames);
-            for (std::size_t i = 0; i < count; ++i) {
-                const float sample =
-                    queued.samples[queued.offset + i] / 32768.0f;
-                for (std::size_t channel = 0; channel < channels; ++channel)
-                    output_samples[channel][written_frames + i] = sample;
-            }
+            std::array<float *, MAX_AUDIO_CHANNELS> channel_buffers{};
+            for (std::size_t channel = 0; channel < channels; ++channel)
+                channel_buffers[channel] =
+                    output_samples[channel].data() + written_frames;
+            ojowaptm::mono_s16_to_planar(
+                queued.samples.data() + queued.offset, count,
+                channel_buffers.data(), channels);
 
             queued.offset += count;
             written_frames += count;

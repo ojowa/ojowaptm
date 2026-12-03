@@ -45,6 +45,17 @@ npx expo start
 5. Tap **START STREAMING**.
 6. Your phone's mic audio now appears in OBS.
 
+The source's **Listen Port** setting is applied while the source is running.
+The plugin reports port `0` during a rebind or bind failure and discovery only
+advertises the TCP port after it has successfully bound. Discovery uses UDP
+port `8766`; allow it and the configured TCP port through the PC firewall.
+Standard-mode automatic reconnect uses up to 10 retries with a 1–10 second
+increasing delay. Tap **CANCEL CONNECTION** while connecting or **STOP
+STREAMING** while live to cancel retries and release the stream. The app locks
+its target host and port for the duration of a connection session; cancel or
+stop before changing them. The OBS plugin applies its **Listen Port** change by
+rebinding its listener.
+
 ## Security Note
 
 All audio is transported over plain TCP (no TLS/encryption) on your local WiFi network. Anyone on the same WiFi can send audio to OBS. Only use on trusted networks.
@@ -69,6 +80,40 @@ Copy the resulting `ojowaPTM-obs.dll` (Windows) or `.so` (Linux) to the OBS
 plugin directory, restart OBS, and add "ojowaPTM Microphone" as an audio
 source. The listener and discovery service are active while that source
 instance exists.
+
+## Checks and Android release signing
+
+Run the mobile checks from the repository root:
+
+```powershell
+npm ci --legacy-peer-deps
+npm test -- --runInBand
+npx tsc --noEmit
+```
+
+The Android CI job also runs `:app:compileDebugJavaWithJavac` and builds the
+debug APK. The Windows OBS workflow builds the plugin and runs the protocol and
+audio-conversion CTest suites. Android APK filenames use the
+`ojowaptm-<abi>-<build-type>.apk` pattern.
+
+Debug builds do not need release signing credentials. For a local signed
+release, copy `android\key.properties.example` to `android\key.properties`,
+fill in the local values, and place the keystore at the configured path.
+`android\key.properties` and the configured keystore paths are ignored by Git.
+Alternatively, provide `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`,
+`KEY_ALIAS`, and `KEY_PASSWORD` as environment variables. CI release builds use
+protected repository secrets (`ANDROID_RELEASE_KEYSTORE_BASE64`,
+`ANDROID_RELEASE_KEYSTORE_PASSWORD`, `ANDROID_RELEASE_KEY_ALIAS`, and
+`ANDROID_RELEASE_KEY_PASSWORD`); a tag release fails if migrated signing
+credentials are unavailable and never falls back to a debug APK.
+
+The previously used Android signing material was present in repository history.
+A replacement certificate is configured for app version 1.0.2 (version code 3).
+Because the app has been distributed as sideloaded APKs, existing installs
+signed with the previous certificate must be uninstalled before this build can
+be installed; uninstalling may remove local app data. Do not reuse the exposed
+key. Configure the new CI secrets from the replacement keystore before
+publishing a tag release.
 
 ### Protocol
 Protocol v1 uses a 24-byte little-endian header followed by exactly the

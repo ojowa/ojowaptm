@@ -4,10 +4,37 @@ plugins {
 }
 
 import com.android.build.OutputFile
+import java.util.Properties
 
 react {
     entryFile = file("../../index.js")
 }
+
+def releaseSigningProperties = new Properties()
+def releaseSigningPropertiesFile = rootProject.file("key.properties")
+if (releaseSigningPropertiesFile.isFile()) {
+    releaseSigningPropertiesFile.withInputStream {
+        releaseSigningProperties.load(it)
+    }
+}
+
+def signingValue = { String environmentName, String propertyName ->
+    System.getenv(environmentName) ?: releaseSigningProperties.getProperty(propertyName)
+}
+
+def releaseStoreFilePath = signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
+def releaseStorePassword = signingValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+def releaseKeyAlias = signingValue("KEY_ALIAS", "keyAlias")
+def releaseKeyPassword = signingValue("KEY_PASSWORD", "keyPassword")
+def releaseStoreFile = releaseStoreFilePath
+    ? (new File(releaseStoreFilePath).isAbsolute()
+        ? new File(releaseStoreFilePath)
+        : rootProject.file(releaseStoreFilePath))
+    : null
+def releaseSigningConfigured =
+    [releaseStoreFilePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword]
+        .every { value -> value != null && !value.trim().isEmpty() } &&
+        releaseStoreFile != null && releaseStoreFile.isFile()
 
 android {
     ndkVersion rootProject.ext.ndkVersion
@@ -19,8 +46,8 @@ android {
         applicationId "com.ojowacam.ojowaPTM"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 2
-        versionName "1.0.1"
+        versionCode 3
+        versionName "1.0.2"
     }
     splits {
         abi {
@@ -32,17 +59,21 @@ android {
     }
     signingConfigs {
         release {
-            storeFile file("../ojowaptm-release-key.jks")
-            storePassword "ojowaptm123"
-            keyAlias "ojowaptm"
-            keyPassword "ojowaptm123"
+            if (releaseSigningConfigured) {
+                storeFile releaseStoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
         }
     }
     buildTypes {
         debug {
         }
         release {
-            signingConfig signingConfigs.release
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
         }
@@ -50,6 +81,33 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+android.applicationVariants.all { variant ->
+    variant.outputs.each { output ->
+        def abi = output.getFilter(OutputFile.ABI)
+        def abiSuffix = abi ? "-${abi}" : ""
+        output.outputFileName =
+            "ojowaptm${abiSuffix}-${variant.buildType.name}.apk"
+    }
+}
+
+tasks.configureEach {
+    if (name ==~ /(?i)(assemble|bundle|package|validateSigning).*release.*/) {
+        dependsOn("verifyReleaseSigningConfiguration")
+    }
+}
+
+tasks.register("verifyReleaseSigningConfiguration") {
+    doLast {
+        if (!releaseSigningConfigured) {
+            throw new GradleException(
+                "Release signing is not configured. Set ANDROID_KEYSTORE_PATH, " +
+                "ANDROID_KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD, or provide " +
+                "the equivalent values in android/key.properties with an existing keystore."
+            )
+        }
     }
 }
 

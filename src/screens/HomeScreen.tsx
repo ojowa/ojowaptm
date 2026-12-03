@@ -21,25 +21,69 @@ import {
   NativeEventEmitter,
 } from 'react-native';
 import { AudioCaptureService } from '../services/AudioCaptureService';
-import { WiFiStreamService } from '../services/WiFiStreamService';
+import { monotonicNowMs } from '../services/ObsProtocol';
+import {
+  MAX_RECONNECT_ATTEMPTS,
+  WiFiStreamService,
+} from '../services/WiFiStreamService';
 import { UltraLowLatencyStreamService } from '../services/UltraLowLatencyStreamService';
 import StreamingScreen from './StreamingScreen';
-import type { AudioConfig, AudioSource, ObsConnection, StreamState, ObsServerInfo, StreamErrorType } from '../types';
+import type {
+  AudioConfig,
+  AudioSource,
+  ObsConnection,
+  StreamState,
+  ObsServerInfo,
+  StreamErrorType,
+  StreamMetrics,
+} from '../types';
 import { DEFAULT_AUDIO_CONFIG, DEFAULT_OBS_PORT, DEFAULT_DISCOVERY_PORT, AUDIO_SOURCE_OPTIONS } from '../types';
 import { baseStyles, buttonVariantStyles, statusBadgeStyles } from '../styles/common';
 
-const DISCOVERY_MAGIC = 'OPTM_DISCOVER';
-const DISCOVERY_RESPONSE_MAGIC = 'OPTM_DISC_RESP';
 const DISCOVERY_TIMEOUT_MS = 4000;
+const DISCOVERY_CLIENT_TIMEOUT_MS = DISCOVERY_TIMEOUT_MS + 2000;
+const METRICS_UI_INTERVAL_MS = 250;
+
+const EMPTY_METRICS: StreamMetrics = { rttMs: null, lastAckAtMonotonicMs: null };
+
+type StreamStopReason = {
+  message: string;
+  errorType?: StreamErrorType | null;
+  nativeError?: string | null;
+};
+
+type TransportState = {
+  connected: boolean;
+  error: string | null;
+  errorType?: StreamErrorType | null;
+  nativeError?: string | null;
+  lastRttMs?: number | null;
+  reconnecting?: boolean;
+  retryAttempt?: number | null;
+  retryLimit?: number;
+};
+
+type DiscoveryResult = {
+  scanId: number;
+  foundCount: number;
+  malformedCount: number;
+  error: string | null;
+};
+
+type DiscoverySession = {
+  id: number;
+  timeout: ReturnType<typeof setTimeout> | null;
+  subscriptions: Array<{ remove(): void }>;
+};
 
 const { ObsDiscovery } = NativeModules as {
   ObsDiscovery?: {
-    startDiscovery(): void;
-    stopDiscovery(): void;
+    startDiscovery(scanId: number): void;
+    stopDiscovery(scanId: number): void;
   }
 };
 
-const discoveryEmitter = new NativeEventEmitter(ObsDiscovery as any);
+const discoveryEmitter = ObsDiscovery ? new NativeEventEmitter(ObsDiscovery as any) : null;
 
 const useKeepAwake = (enabled: boolean) => {
   const wakeLockRef = useRef<any>(null);
@@ -81,6 +125,15 @@ const isDifferentSubnet = (ip1: string, ip2: string): boolean => {
   return parts1[0] !== parts2[0] || parts1[1] !== parts2[1] || parts1[2] !== parts2[2];
 };
 
+const isValidIpv4Address = (address: string): boolean => {
+  const parts = address.split('.');
+  return parts.length === 4 && parts.every((part) => {
+    if (!/^\d+$/.test(part)) return false;
+    const octet = Number(part);
+    return octet >= 0 && octet <= 255;
+  });
+};
+
 export default function HomeScreen() {
   const [config, setConfig] = useState<AudioConfig>(DEFAULT_AUDIO_CONFIG);
   const [connection, setConnection] = useState<ObsConnection>({
@@ -91,6 +144,10 @@ export default function HomeScreen() {
     isConnected: false,
     isStreaming: false,
     isConnecting: false,
+    isStopping: false,
+    isReconnecting: false,
+    retryAttempt: null,
+    retryLimit: MAX_RECONNECT_ATTEMPTS,
     isMuted: false,
     level: 0,
     error: null,
@@ -99,27 +156,153 @@ export default function HomeScreen() {
     obshost: null,
     obsport: null,
     lastConnectedIP: null,
-    lastRttMs: null,
+    metrics: EMPTY_METRICS,
   });
   const [ipAddress, setIpAddress] = useState<string>('');
   const [audioSource, setAudioSource] = useState<AudioSource>('mic');
   const [ultraLowLatency, setUltraLowLatency] = useState<boolean>(false);
-  const [lastSendTime, setLastSendTime] = useState<number>(0);
+  const [isTestingConnection, setIsTestingConnection] = useState(false);
   const [discoveredServers, setDiscoveredServers] = useState<ObsServerInfo[]>([]);
   const [isDiscovering, setIsDiscovering] = useState(false);
-  const discoverySubRef = useRef<any>(null);
+  const discoverySessionRef = useRef<DiscoverySession | null>(null);
+  const nextDiscoveryScanIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const operationRef = useRef(0);
+  const stopPromiseRef = useRef<Promise<void> | null>(null);
+  const isMutedRef = useRef(false);
+  const metricsRef = useRef<StreamMetrics>(EMPTY_METRICS);
+  const lastMetricsRenderAtRef = useRef(0);
+  const metricsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const toggleMute = () => {
-    const newMuted = !state.isMuted;
-    setState((prev) => ({ ...prev, isMuted: newMuted }));
-    // T17: Mute works in both standard and ultra-low-latency modes
-    if (ultraLowLatency) {
-      UltraLowLatencyStreamService.setMuted(newMuted);
+  const clearMetrics = useCallback(() => {
+    metricsRef.current = EMPTY_METRICS;
+    lastMetricsRenderAtRef.current = 0;
+    if (metricsTimerRef.current) clearTimeout(metricsTimerRef.current);
+    metricsTimerRef.current = null;
+  }, []);
+
+  const updateMetrics = useCallback((rttMs: number, operation: number) => {
+    metricsRef.current = { rttMs, lastAckAtMonotonicMs: monotonicNowMs() };
+    const now = monotonicNowMs();
+    const elapsed = now - lastMetricsRenderAtRef.current;
+    const flush = () => {
+      metricsTimerRef.current = null;
+      if (!mountedRef.current || operationRef.current !== operation) return;
+      lastMetricsRenderAtRef.current = monotonicNowMs();
+      setState((prev) => ({ ...prev, metrics: metricsRef.current }));
+    };
+
+    if (elapsed >= METRICS_UI_INTERVAL_MS) {
+      if (metricsTimerRef.current) clearTimeout(metricsTimerRef.current);
+      flush();
+    } else if (!metricsTimerRef.current) {
+      metricsTimerRef.current = setTimeout(flush, METRICS_UI_INTERVAL_MS - elapsed);
     }
-  };
+  }, []);
+
+  const stopStream = useCallback((reason?: StreamStopReason): Promise<void> => {
+    if (stopPromiseRef.current) return stopPromiseRef.current;
+
+    operationRef.current += 1;
+    clearMetrics();
+    isMutedRef.current = false;
+    if (mountedRef.current) {
+      setState((prev) => ({
+        ...prev,
+        isConnected: false,
+        isStreaming: false,
+        isConnecting: false,
+        isStopping: true,
+        isReconnecting: false,
+        retryAttempt: null,
+        isMuted: false,
+        level: 0,
+        metrics: EMPTY_METRICS,
+        error: reason?.message ?? null,
+        errorType: reason?.errorType ?? null,
+        nativeError: reason?.nativeError ?? null,
+      }));
+    }
+
+    const cleanupErrors: string[] = [];
+    const task = Promise.resolve().then(async () => {
+      try {
+        await AudioCaptureService.stopCapture();
+      } catch (error) {
+        cleanupErrors.push(error instanceof Error ? error.message : String(error));
+      }
+      try {
+        WiFiStreamService.disconnect();
+      } catch (error) {
+        cleanupErrors.push(error instanceof Error ? error.message : String(error));
+      }
+      try {
+        const stopped = await UltraLowLatencyStreamService.disconnect();
+        if (!stopped) cleanupErrors.push('Native audio workers did not stop cleanly');
+      } catch (error) {
+        cleanupErrors.push(error instanceof Error ? error.message : String(error));
+      }
+
+      if (mountedRef.current) {
+        const cleanupMessage = cleanupErrors.length > 0
+          ? `Stream cleanup failed: ${cleanupErrors.join('; ')}`
+          : null;
+        setState((prev) => ({
+          ...prev,
+          isConnected: false,
+          isStreaming: false,
+          isConnecting: false,
+          isStopping: false,
+          isMuted: false,
+          level: 0,
+          metrics: EMPTY_METRICS,
+          error: cleanupMessage ?? reason?.message ?? null,
+          errorType: reason?.errorType ?? (cleanupMessage ? 'unknown' : null),
+          nativeError: reason?.nativeError ?? (cleanupMessage ?? null),
+        }));
+      }
+    }).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('Unexpected stream cleanup failure:', error);
+      if (mountedRef.current) {
+        setState((prev) => ({
+          ...prev,
+          isConnected: false,
+          isStreaming: false,
+          isConnecting: false,
+          isStopping: false,
+          isMuted: false,
+          level: 0,
+          metrics: EMPTY_METRICS,
+          error: `Stream cleanup failed: ${message}`,
+          errorType: 'unknown',
+          nativeError: message,
+        }));
+      }
+    });
+    stopPromiseRef.current = task;
+    void task.then(() => {
+      if (stopPromiseRef.current === task) stopPromiseRef.current = null;
+    });
+    return task;
+  }, [clearMetrics]);
+
+  const toggleMute = useCallback(() => {
+    const newMuted = !isMutedRef.current;
+    try {
+      if (ultraLowLatency) UltraLowLatencyStreamService.setMuted(newMuted);
+      isMutedRef.current = newMuted;
+      setState((prev) => ({ ...prev, isMuted: newMuted, level: newMuted ? 0 : prev.level }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      void stopStream({ message, errorType: 'audio' });
+    }
+  }, [stopStream, ultraLowLatency]);
 
   // T13: Reconnect UX helpers
   const getConnectionBadgeStyle = () => {
+    if (state.isStopping) return styles.statusConnecting;
+    if (state.isReconnecting) return styles.statusConnecting;
     if (state.isConnected) return styles.statusConnected;
     if (state.isConnecting) return styles.statusConnecting;
     if (WiFiStreamService.getIsReconnecting()) return styles.statusConnecting;
@@ -127,20 +310,14 @@ export default function HomeScreen() {
   };
 
   const getConnectionStatusText = () => {
+    if (state.isStopping) return 'STOPPING…';
+    if (state.isReconnecting) {
+      return `RECONNECTING (${state.retryAttempt ?? 0}/${state.retryLimit})…`;
+    }
     if (state.isConnected) return 'CONNECTED';
     if (state.isConnecting) return 'CONNECTING…';
     if (WiFiStreamService.getIsReconnecting()) return 'RECONNECTING…';
     return 'DISCONNECTED';
-  };
-
-  const handleStopStream = () => {
-    if (ultraLowLatency) {
-      UltraLowLatencyStreamService.disconnect();
-    } else {
-      AudioCaptureService.stopCapture();
-      WiFiStreamService.disconnect();
-    }
-    setState((prev) => ({ ...prev, isStreaming: false, isConnected: false, level: 0, error: null }));
   };
 
   const updateHost = (text: string) => {
@@ -154,145 +331,268 @@ export default function HomeScreen() {
   };
 
   const updateAudioSource = async (source: AudioSource) => {
-    setAudioSource(source);
-    setConfig((prev) => ({ ...prev, audioSource: source }));
-    // T12: Apply audio source change to native module even while streaming
-    if (AudioCaptureService.isCapturing()) {
-      try {
+    if (state.isStreaming && ultraLowLatency) {
+      Alert.alert(
+        'Stop stream to change source',
+        'The low-latency audio source can only be changed before starting a stream.'
+      );
+      return;
+    }
+    try {
+      if (AudioCaptureService.isCapturing()) {
         await AudioCaptureService.setAudioSource(source);
-      } catch {
-        // Ignore - source will apply on next capture start
       }
+      setAudioSource(source);
+      setConfig((prev) => ({ ...prev, audioSource: source }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      Alert.alert('Audio source change failed', message);
+      if (state.isStreaming) void stopStream({ message, errorType: 'audio' });
     }
   };
 
+  const handleStateChange = useCallback(
+    ({
+      connected,
+      error,
+      errorType,
+      nativeError,
+      lastRttMs,
+      reconnecting,
+      retryAttempt,
+      retryLimit,
+    }: TransportState, operation: number) => {
+      if (!mountedRef.current || operationRef.current !== operation) return;
+      if (!connected) {
+        if (reconnecting) {
+          clearMetrics();
+          setState((prev) => ({
+            ...prev,
+            isConnected: false,
+            isReconnecting: true,
+            retryAttempt: retryAttempt ?? prev.retryAttempt,
+            retryLimit: retryLimit ?? prev.retryLimit,
+            metrics: EMPTY_METRICS,
+            error,
+            errorType: errorType ?? null,
+            nativeError: nativeError ?? null,
+          }));
+          return;
+        }
+        if (stopPromiseRef.current) return;
+        void stopStream({
+          message: error ?? 'Connection to OBS was lost.',
+          errorType: errorType ?? 'network',
+          nativeError,
+        });
+        return;
+      }
+
+      setState((prev) => ({
+        ...prev,
+        isConnected: true,
+        isReconnecting: false,
+        retryAttempt: null,
+        retryLimit: retryLimit ?? prev.retryLimit,
+        error,
+        errorType: errorType ?? null,
+        nativeError: nativeError ?? null,
+        lastConnectedIP: connection.host,
+      }));
+      if (typeof lastRttMs === 'number' && Number.isFinite(lastRttMs)) {
+        updateMetrics(lastRttMs, operation);
+      }
+    },
+    [clearMetrics, connection.host, stopStream, updateMetrics]
+  );
+
   const toggleStream = async () => {
+    if (isTestingConnection) return;
+    if (state.isConnecting) {
+      await stopStream();
+      return;
+    }
+    if (state.isStreaming) {
+      await stopStream();
+      return;
+    }
+    if (state.isStopping) return;
     if (!connection.host) {
       Alert.alert('Enter OBS IP', 'Please type the IP address of the PC running OBS.');
       return;
     }
 
-    if (Platform.OS === 'android') {
-      const granted = await PermissionsAndroid.request(
-        PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
-        {
-          title: 'Microphone Permission',
-          message: 'ojowaPTM needs access to your microphone to stream audio to OBS.',
-          buttonNeutral: 'Ask Me Later',
-          buttonNegative: 'Cancel',
-          buttonPositive: 'OK',
-        }
-      );
-      if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-        Alert.alert('Permission Required', 'Microphone permission is required to stream audio.');
-        return;
-      }
-    }
-
-    setState((prev) => ({ ...prev, error: null, isConnecting: true, lastRttMs: null }));
+    const operation = ++operationRef.current;
+    clearMetrics();
+    setState((prev) => ({
+      ...prev,
+      error: null,
+      errorType: null,
+      nativeError: null,
+      isConnecting: true,
+      isStreaming: false,
+      isStopping: false,
+      isReconnecting: false,
+      retryAttempt: null,
+      retryLimit: MAX_RECONNECT_ATTEMPTS,
+      metrics: EMPTY_METRICS,
+    }));
 
     try {
+      if (Platform.OS === 'android') {
+        const granted = await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+          {
+            title: 'Microphone Permission',
+            message: 'ojowaPTM needs access to your microphone to stream audio to OBS.',
+            buttonNeutral: 'Ask Me Later',
+            buttonNegative: 'Cancel',
+            buttonPositive: 'OK',
+          }
+        );
+        if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+          throw Object.assign(new Error('Microphone permission is required to stream audio.'), {
+            errorType: 'audio' as StreamErrorType,
+          });
+        }
+      }
+
+      if (!mountedRef.current || operationRef.current !== operation) return;
+      const onTransportState = (next: TransportState) => handleStateChange(next, operation);
+
       if (ultraLowLatency) {
-        console.log('Starting ultra-low latency stream...');
-        const connected = await UltraLowLatencyStreamService.connect(connection, handleStateChange);
-        console.log('Ultra-low latency connect result:', connected);
-        if (!connected) {
-          setState((prev) => ({ ...prev, error: 'Failed to start ultra-low latency mode.' }));
-          return;
-        }
-        setState((prev) => ({ ...prev, isStreaming: true }));
-        console.log('Ultra-low latency streaming started');
+        UltraLowLatencyStreamService.setMuted(isMutedRef.current);
+        const connected = await UltraLowLatencyStreamService.connect(
+          connection,
+          audioSource,
+          onTransportState
+        );
+        if (!mountedRef.current || operationRef.current !== operation) return;
+        if (!connected) throw new Error('Failed to start ultra-low latency mode.');
       } else {
-        const connected = await WiFiStreamService.connect(connection, handleStateChange);
-        if (!connected) {
-          setState((prev) => ({ ...prev, error: 'Failed to connect to OBS. Check IP/port.' }));
-          return;
-        }
+        const connected = await WiFiStreamService.connect(connection, onTransportState);
+        if (!mountedRef.current || operationRef.current !== operation) return;
+        if (!connected) throw new Error('Failed to connect to OBS. Check IP and port.');
 
         const started = await AudioCaptureService.startCapture(
           config,
           (pcm) => {
-            if (!state.isMuted && WiFiStreamService.isConnected()) {
-              setLastSendTime(Date.now());
-              WiFiStreamService.sendPcm(config, pcm);
-            }
+            if (!mountedRef.current || operationRef.current !== operation) return;
+            if (isMutedRef.current) pcm.fill(0);
+            if (WiFiStreamService.isConnected()) WiFiStreamService.sendPcm(config, pcm);
           },
           (level) => {
-            setState((prev) => ({ ...prev, level }));
+            if (!mountedRef.current || operationRef.current !== operation) return;
+            setState((prev) => ({ ...prev, level: isMutedRef.current ? 0 : level }));
           },
           (message, errorType) => {
-            // T19: Surface async native audio errors to UI state
-            setState((prev) => ({ ...prev, error: message, errorType }));
-            console.error('Audio capture error from native:', message, errorType);
+            if (!mountedRef.current || operationRef.current !== operation) return;
+            void stopStream({ message, errorType });
           }
         );
+        if (!mountedRef.current || operationRef.current !== operation) return;
+        if (!started) throw new Error('Failed to start microphone capture.');
+      }
 
-        if (!started) {
-          WiFiStreamService.disconnect();
-          setState((prev) => ({ ...prev, error: 'Failed to start microphone capture.' }));
-          return;
-        }
-
-        setState((prev) => ({ ...prev, isStreaming: true }));
+      setState((prev) => ({
+        ...prev,
+        isConnected: true,
+        isStreaming: true,
+        isConnecting: false,
+        isReconnecting: false,
+        retryAttempt: null,
+      }));
+    } catch (error) {
+      if (mountedRef.current && operationRef.current === operation) {
+        const message = error instanceof Error ? error.message : String(error);
+        const errorType = error instanceof Error && 'errorType' in error
+          && (error.errorType === 'network' || error.errorType === 'audio'
+            || error.errorType === 'config' || error.errorType === 'unknown')
+          ? error.errorType
+          : 'unknown';
+        await stopStream({ message, errorType });
       }
     } finally {
-      setState((prev) => ({ ...prev, isConnecting: false }));
+      if (mountedRef.current && operationRef.current === operation) {
+        setState((prev) => ({ ...prev, isConnecting: false }));
+      }
     }
   };
 
-  const handleStateChange = useCallback(
-    ({ connected, error, errorType, nativeError, lastRttMs }: {
-      connected: boolean;
-      error: string | null;
-      errorType?: StreamErrorType | null;
-      nativeError?: string | null;
-      lastRttMs?: number | null;
-    }) => {
-      setState((prev) => ({
-        ...prev,
-        isConnected: connected,
-        error,
-        errorType: errorType ?? null,
-        nativeError: nativeError ?? null,
-        lastConnectedIP: connection.host,
-        lastRttMs: lastRttMs === undefined ? prev.lastRttMs : lastRttMs,
-      }));
-      if (!connected) {
-        setState((prev) => ({ ...prev, isStreaming: false }));
+  const cancelDiscovery = useCallback((scanId?: number) => {
+    const scan = discoverySessionRef.current;
+    if (!scan || (scanId !== undefined && scan.id !== scanId)) return;
+
+    discoverySessionRef.current = null;
+    if (scan.timeout !== null) clearTimeout(scan.timeout);
+    scan.subscriptions.forEach((subscription) => subscription.remove());
+    if (ObsDiscovery) {
+      try {
+        ObsDiscovery.stopDiscovery(scan.id);
+      } catch (error) {
+        console.error('Could not cancel OBS discovery scan:', error);
       }
-    },
-    [connection.host]
-  );
+    }
+    if (mountedRef.current) setIsDiscovering(false);
+  }, []);
+
+  const finishDiscovery = useCallback((result: DiscoveryResult) => {
+    const scan = discoverySessionRef.current;
+    if (!scan || scan.id !== result.scanId) return;
+
+    discoverySessionRef.current = null;
+    if (scan.timeout !== null) clearTimeout(scan.timeout);
+    scan.subscriptions.forEach((subscription) => subscription.remove());
+    if (ObsDiscovery) {
+      try {
+        ObsDiscovery.stopDiscovery(scan.id);
+      } catch (error) {
+        console.error('Could not finalize OBS discovery scan:', error);
+      }
+    }
+    if (mountedRef.current) setIsDiscovering(false);
+    if (!mountedRef.current) return;
+
+    if (result.error) {
+      Alert.alert('OBS Discovery Failed', result.error);
+    } else if (result.foundCount === 0 && result.malformedCount > 0) {
+      Alert.alert(
+        'Invalid OBS Discovery Response',
+        'A response was received but its format or TCP port was invalid. Update or reconfigure the ojowaPTM OBS plugin.'
+      );
+    } else if (result.foundCount === 0) {
+      Alert.alert(
+        'No OBS Server Found',
+        'No listener responded. Add the ojowaPTM source in OBS, confirm both devices are on the same network, and allow UDP discovery and the configured TCP port through the firewall.'
+      );
+    }
+  }, []);
 
   useEffect(() => {
     (async () => {
       try {
         const ip = await getIpAddress();
-        setIpAddress(ip);
+        if (mountedRef.current) setIpAddress(ip);
       } catch {
-        setIpAddress('unknown');
+        if (mountedRef.current) setIpAddress('unknown');
       }
     })();
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      WiFiStreamService.disconnect();
-      if (discoverySubRef.current) {
-        discoverySubRef.current.remove();
-        discoverySubRef.current = null;
-      }
-      if (ObsDiscovery) {
-        ObsDiscovery.stopDiscovery();
-      }
+      mountedRef.current = false;
+      void stopStream();
+      cancelDiscovery();
     };
-  }, []);
+  }, [cancelDiscovery, stopStream]);
 
   useEffect(() => {
     if (
       discoveredServers.length === 1 &&
       connection.host === '' &&
-      state.lastConnectedIP === ''
+      state.lastConnectedIP === null
     ) {
       const server = discoveredServers[0];
       setConnection((prev) => ({ ...prev, host: server.ip, port: server.port }));
@@ -305,69 +605,138 @@ export default function HomeScreen() {
   }, [discoveredServers, connection.host, state.lastConnectedIP]);
 
   const testConnection = async () => {
+    if (isTestingConnection || state.isConnecting || state.isStopping) return;
     if (!connection.host) {
       Alert.alert('Enter OBS IP', 'Please type the IP address of the PC running OBS.');
       return;
     }
+    setIsTestingConnection(true);
     setState((prev) => ({ ...prev, isConnecting: true }));
     try {
       const rttMs = await UltraLowLatencyStreamService.testConnection(connection);
-      setState((prev) => ({ ...prev, lastRttMs: rttMs }));
       Alert.alert('Connection Test', `OBS responded in ${rttMs.toFixed(1)} ms round-trip time.`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error('Connection test error:', message);
       Alert.alert('Connection Test Failed', message);
     } finally {
-      setState((prev) => ({ ...prev, isConnecting: false }));
+      if (mountedRef.current) {
+        setIsTestingConnection(false);
+        setState((prev) => ({ ...prev, isConnecting: false }));
+      }
     }
   };
 
-  const discoverObsServers = useCallback(async () => {
-    if (!ObsDiscovery) {
+  const discoverObsServers = useCallback(() => {
+    if (!ObsDiscovery || !discoveryEmitter) {
+      Alert.alert('OBS Discovery Unavailable', 'The native discovery service is not available.');
       return;
     }
+
+    if (discoverySessionRef.current) {
+      cancelDiscovery(discoverySessionRef.current.id);
+    }
+    const scanId = ++nextDiscoveryScanIdRef.current;
+    const scan: DiscoverySession = { id: scanId, timeout: null, subscriptions: [] };
+    discoverySessionRef.current = scan;
     setIsDiscovering(true);
     setDiscoveredServers([]);
 
-    discoverySubRef.current = discoveryEmitter.addListener('onObsDiscovered', (event: {
+    scan.subscriptions.push(discoveryEmitter.addListener('onObsDiscovered', (event: {
+      scanId?: number;
       ip: string;
       port: number;
       deviceName: string;
     }) => {
+      if (event?.scanId !== scanId) return;
+      if (
+        typeof event.ip !== 'string' ||
+        !isValidIpv4Address(event.ip) ||
+        !Number.isInteger(event.port) ||
+        event.port < 1024 ||
+        event.port > 65535 ||
+        typeof event.deviceName !== 'string' ||
+        event.deviceName.trim().length === 0
+      ) {
+        finishDiscovery({
+          scanId,
+          foundCount: 0,
+          malformedCount: 1,
+          error: null,
+        });
+        return;
+      }
       setDiscoveredServers((prev) => {
         if (prev.some((s) => s.ip === event.ip && s.port === event.port)) {
           return prev;
         }
         return [...prev, { ip: event.ip, port: event.port, deviceName: event.deviceName }];
       });
-    });
+    }));
+    scan.subscriptions.push(
+      discoveryEmitter.addListener('onObsDiscoveryComplete', (event: DiscoveryResult) => {
+        if (event?.scanId !== scanId) return;
+        if (
+          !Number.isInteger(event.foundCount) ||
+          event.foundCount < 0 ||
+          !Number.isInteger(event.malformedCount) ||
+          event.malformedCount < 0 ||
+          (event.error !== null && typeof event.error !== 'string')
+        ) {
+          finishDiscovery({
+            scanId,
+            foundCount: 0,
+            malformedCount: 1,
+            error: null,
+          });
+          return;
+        }
+        finishDiscovery(event);
+      })
+    );
+    scan.timeout = setTimeout(() => {
+      finishDiscovery({
+        scanId,
+        foundCount: 0,
+        malformedCount: 0,
+        error: 'Discovery timed out before the native scan completed. Check Wi-Fi and local-network access.',
+      });
+    }, DISCOVERY_CLIENT_TIMEOUT_MS);
 
-    ObsDiscovery.startDiscovery();
-
-    setTimeout(() => {
-      ObsDiscovery.stopDiscovery();
-      setIsDiscovering(false);
-      discoverySubRef.current?.remove();
-      discoverySubRef.current = null;
-    }, DISCOVERY_TIMEOUT_MS + 500);
-  }, []);
+    try {
+      ObsDiscovery.startDiscovery(scanId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      finishDiscovery({
+        scanId,
+        foundCount: 0,
+        malformedCount: 0,
+        error: message,
+      });
+    }
+  }, [cancelDiscovery, finishDiscovery]);
 
   const handleDiscoverPress = useCallback(() => {
-    discoverObsServers();
-  }, []);
+    if (discoverySessionRef.current) {
+      cancelDiscovery(discoverySessionRef.current.id);
+    } else {
+      discoverObsServers();
+    }
+  }, [cancelDiscovery, discoverObsServers]);
 
   useKeepAwake(state.isStreaming);
+
+  const handleStopStream = useCallback(() => {
+    void stopStream();
+  }, [stopStream]);
 
   if (state.isStreaming) {
     return (
       <StreamingScreen
-        config={config}
         connection={connection}
         state={state}
         ultraLowLatency={ultraLowLatency}
         phoneIp={ipAddress}
-        lastSendTime={lastSendTime}
         onStop={handleStopStream}
         onToggleMute={toggleMute}
         onToggleUltraLowLatency={setUltraLowLatency}
@@ -411,8 +780,8 @@ export default function HomeScreen() {
       <View style={styles.card}>
         <View style={styles.sectionHeader}>
           <Text style={styles.sectionTitle}>OBS PC (WiFi)</Text>
-          <TouchableOpacity style={styles.discoverButton} onPress={handleDiscoverPress} disabled={isDiscovering}>
-            <Text style={styles.discoverButtonText}>{isDiscovering ? 'Scanning…' : 'Scan for OBS'}</Text>
+          <TouchableOpacity style={styles.discoverButton} onPress={handleDiscoverPress}>
+            <Text style={styles.discoverButtonText}>{isDiscovering ? 'Cancel scan' : 'Scan for OBS'}</Text>
           </TouchableOpacity>
         </View>
         {isDiscovering && <ActivityIndicator size="small" color="#0a84ff" style={styles.smallSpinner} />}
@@ -424,6 +793,7 @@ export default function HomeScreen() {
                 key={index}
                 style={styles.discoveredItem}
                 onPress={() => setConnection(prev => ({ ...prev, host: server.ip, port: server.port }))}
+                disabled={state.isConnecting || state.isStopping}
               >
                 <View style={styles.discoveredItemInfo}>
                   <Text style={styles.discoveredItemIp}>{server.ip}:{server.port}</Text>
@@ -442,6 +812,7 @@ export default function HomeScreen() {
             onChangeText={updateHost}
             autoCapitalize="none"
             spellCheck={false}
+            editable={!state.isConnecting && !state.isStopping}
           />
           <TextInput
             style={[styles.input, styles.inputPort]}
@@ -449,6 +820,7 @@ export default function HomeScreen() {
             value={String(connection.port)}
             onChangeText={updatePort}
             keyboardType="numeric"
+            editable={!state.isConnecting && !state.isStopping}
           />
           <TouchableOpacity style={styles.testButton} onPress={testConnection} disabled={state.isConnecting}>
             <Text style={styles.testButtonText}>Test</Text>
@@ -464,6 +836,7 @@ export default function HomeScreen() {
               key={opt.value}
               style={[styles.sourceButton, audioSource === opt.value ? styles.sourceButtonActive : null]}
               onPress={() => updateAudioSource(opt.value)}
+              disabled={state.isConnecting || state.isStopping}
             >
               <Text style={[styles.sourceText, audioSource === opt.value ? styles.sourceTextActive : null]}>
                 {opt.label}
@@ -479,7 +852,7 @@ export default function HomeScreen() {
           <Switch
             value={ultraLowLatency}
             onValueChange={setUltraLowLatency}
-            disabled={state.isStreaming || state.isConnecting}
+            disabled={state.isStreaming || state.isConnecting || state.isStopping}
             thumbColor={ultraLowLatency ? '#30d158' : '#8e93a0'}
             trackColor={{ false: '#212833', true: '#1a3d2e' }}
           />
@@ -493,15 +866,15 @@ export default function HomeScreen() {
         <TouchableOpacity
           style={[styles.button, state.isStreaming ? styles.buttonLive : styles.buttonIdle, state.isConnecting && styles.buttonConnecting]}
           onPress={toggleStream}
-          disabled={state.isConnecting}
+          disabled={state.isStopping || isTestingConnection}
         >
-          {state.isConnecting && <ActivityIndicator size="small" color="#fff" style={styles.buttonSpinner} />}
+          {(state.isConnecting || state.isStopping) && <ActivityIndicator size="small" color="#fff" style={styles.buttonSpinner} />}
           <Text style={styles.buttonText}>
-            {state.isConnecting ? 'CONNECTING…' : state.isStreaming ? 'STOP STREAMING' : 'START STREAMING'}
+            {state.isStopping ? 'STOPPING…' : state.isConnecting ? 'CANCEL CONNECTION' : state.isStreaming ? 'STOP STREAMING' : 'START STREAMING'}
           </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.muteButton} onPress={toggleMute} disabled={state.isConnecting || !state.isConnected}>
+        <TouchableOpacity style={styles.muteButton} onPress={toggleMute} disabled={state.isConnecting || state.isStopping || !state.isConnected}>
           <Text style={[styles.muteText, state.isMuted && styles.muteTextActive]}>
             {state.isMuted ? 'UNMUTE' : 'MUTE MIC'}
           </Text>

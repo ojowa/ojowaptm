@@ -1,0 +1,4 @@
+storeFile=app/ojowaptm-release-key.jks
+storePassword=REPLACE_WITH_LOCAL_SECRET
+keyAlias=REPLACE_WITH_LOCAL_ALIAS
+keyPassword=REPLACE_WITH_LOCAL_SECRET

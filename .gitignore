@@ -8,6 +8,8 @@ android/.gradle/
 android/local.properties
 android/keystore.jks
 android/key.properties
+android/ojowaptm-release-key.jks
+android/app/ojowaptm-release-key.jks
 
 # iOS (if used)
 ios/Pods/

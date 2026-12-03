@@ -55,6 +55,13 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(ojowaPTM-protocol-tests tests/protocol-tests.cpp)
     add_test(NAME ojowaPTM-protocol-tests COMMAND ojowaPTM-protocol-tests)
+
+    add_executable(ojowaPTM-audio-conversion-tests
+        tests/audio-conversion-tests.cpp
+    )
+    add_test(NAME ojowaPTM-audio-conversion-tests
+        COMMAND ojowaPTM-audio-conversion-tests
+    )
 endif()
 
 # Configure CPack with WiX template
