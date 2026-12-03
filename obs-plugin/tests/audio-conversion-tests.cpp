@@ -1,4 +1,4 @@
-#include "../src/ojowaPTM-audio-conversion.h"
+#include <ojowaptm/audio_conversion.hpp>
 
 #include <cstdlib>
 #include <iostream>

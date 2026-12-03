@@ -167,4 +167,5 @@ at 48 kHz mono s16le; OBS output must be 48 kHz.
 - `src/services/WiFiStreamService.ts` — TCP client to OBS
 - `src/types.ts` — Shared types & constants
 - `android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java` — Native AudioRecord capture
-- `obs-plugin/src/ojowaPTM-audio-source.cpp` — OBS TCP audio source plugin
+- `obs-plugin/` — OBS plugin source, headers, tests, build, deployment scripts, documentation, and MSI definition
+- `obs-plugin/docs/OBS_PLUGIN_ARCHITECTURE.md` — OBS plugin architecture audit and implementation status

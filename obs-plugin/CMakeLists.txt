@@ -15,30 +15,48 @@ set(CPACK_WIX_UPGRADE_GUID "a1b2c3d4-e5f6-7890-abcd-ef1234567890")
 set(CPACK_WIX_CULTURES "en-US")
 set(CPACK_WIX_PRODUCT_NAME "ojowaPTM OBS Microphone Plugin ${PROJECT_VERSION}")
 
-# OBS built from source: headers in obs-studio/libobs/, library in obs-install/bin/64bit/
-set(OBS_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../obs-studio/libobs")
-# Generated obsconfig.h (included by obs-config.h) is written to the OBS build tree
-set(OBS_CONFIG_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../obs-studio/build/config")
-# w32-pthreads headers (pthread.h) required by libobs/util/threading.h on Windows
-set(OBS_W32_PTHREADS_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../obs-studio/deps/w32-pthreads")
+set(OBS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../obs-studio" CACHE PATH
+    "Optional OBS source tree used for development builds")
+set(OBS_INSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../obs-install" CACHE PATH
+    "Optional OBS install prefix")
+set(OBS_INCLUDE_DIR "" CACHE PATH "Directory containing obs.h")
+set(OBS_CONFIG_INCLUDE_DIR "" CACHE PATH "Directory containing generated obsconfig.h")
+set(OBS_W32_PTHREADS_INCLUDE_DIR "" CACHE PATH "Directory containing w32-pthreads headers")
 
-# Find obs.lib using CMAKE_PREFIX_PATH (set to obs-install) plus explicit fallbacks
-find_library(OBS_LIBRARY NAMES obs.lib
-    PATHS "${CMAKE_SOURCE_DIR}/../obs-install/bin/64bit"
-          "${CMAKE_SOURCE_DIR}/../obs-install/lib/64bit"
-          "${CMAKE_SOURCE_DIR}/../obs-install/lib"
-          "${CMAKE_SOURCE_DIR}/../obs-studio/build/libobs/Release"
-          "${CMAKE_SOURCE_DIR}/../obs-studio/build/libobs/Debug"
+if(NOT OBS_INCLUDE_DIR)
+    set(OBS_INCLUDE_DIR "${OBS_SOURCE_DIR}/libobs")
+endif()
+if(NOT OBS_CONFIG_INCLUDE_DIR)
+    set(OBS_CONFIG_INCLUDE_DIR "${OBS_SOURCE_DIR}/build/config")
+endif()
+if(NOT OBS_W32_PTHREADS_INCLUDE_DIR)
+    set(OBS_W32_PTHREADS_INCLUDE_DIR "${OBS_SOURCE_DIR}/deps/w32-pthreads")
+endif()
+
+find_library(OBS_LIBRARY NAMES obs obs.lib
+    HINTS "${OBS_INSTALL_DIR}/bin/64bit"
+          "${OBS_INSTALL_DIR}/lib/64bit"
+          "${OBS_INSTALL_DIR}/lib"
+          "${OBS_SOURCE_DIR}/build/libobs/Release"
+          "${OBS_SOURCE_DIR}/build/libobs/Debug"
 )
 
 if(NOT OBS_LIBRARY)
-    message(FATAL_ERROR "obs.lib not found. Check OBS build/install paths.")
+    message(FATAL_ERROR "OBS library not found. Set OBS_LIBRARY or OBS_INSTALL_DIR.")
+endif()
+if(NOT EXISTS "${OBS_INCLUDE_DIR}/obs.h")
+    message(FATAL_ERROR "obs.h not found at ${OBS_INCLUDE_DIR}; set OBS_INCLUDE_DIR.")
 endif()
 
 message(STATUS "Found OBS headers at ${OBS_INCLUDE_DIR}")
 message(STATUS "Found OBS library at ${OBS_LIBRARY}")
 
-include_directories("${CMAKE_SOURCE_DIR}/include" "${OBS_INCLUDE_DIR}" "${OBS_CONFIG_INCLUDE_DIR}" "${OBS_W32_PTHREADS_INCLUDE_DIR}")
+include_directories(
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${OBS_INCLUDE_DIR}"
+    "${OBS_CONFIG_INCLUDE_DIR}"
+    "${OBS_W32_PTHREADS_INCLUDE_DIR}"
+)
 
 add_library(ojowaPTM-obs MODULE
     src/ojowaPTM-audio-source.cpp
@@ -61,6 +79,13 @@ if(BUILD_TESTING)
     )
     add_test(NAME ojowaPTM-audio-conversion-tests
         COMMAND ojowaPTM-audio-conversion-tests
+    )
+
+    add_executable(ojowaPTM-jitter-buffer-tests
+        tests/jitter-buffer-tests.cpp
+    )
+    add_test(NAME ojowaPTM-jitter-buffer-tests
+        COMMAND ojowaPTM-jitter-buffer-tests
     )
 endif()
 

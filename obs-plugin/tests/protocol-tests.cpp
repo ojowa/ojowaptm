@@ -1,4 +1,4 @@
-#include "../src/ojowaPTM-protocol.h"
+#include <ojowaptm/protocol.hpp>
 
 #include <cstdlib>
 #include <iostream>

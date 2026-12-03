@@ -16,6 +16,7 @@ import {
   EmitterSubscription,
 } from 'react-native';
 import type { AudioSource, ObsConnection } from '../types';
+import { Logger } from '../utils/Logger';
 
 const { UltraLowLatencyAudio } = NativeModules as {
   UltraLowLatencyAudio?: {
@@ -115,7 +116,7 @@ export class UltraLowLatencyStreamService {
       'onAudioError',
       (params: { message?: string }) => {
         this.lastCaptureError = this.classifyError(params?.message ?? '');
-        console.error('[UltraLowLatency] native error:', this.lastCaptureError);
+        Logger.error('UltraLowLatency native error:', this.lastCaptureError);
         this.isStreaming = false;
         this.onStateChange?.({
           connected: false,
@@ -156,11 +157,11 @@ export class UltraLowLatencyStreamService {
   ): Promise<boolean> {
     const generation = ++this.operationGeneration;
     UltraLowLatencyStreamService.onStateChange = onStateChange;
-    console.log('UltraLowLatencyStreamService.connect called', connection);
+    Logger.info('UltraLowLatencyStreamService.connect called', connection);
 
     if (!UltraLowLatencyAudio) {
       const message = 'UltraLowLatencyAudio native module not available';
-      console.error(message);
+      Logger.error(message);
       onStateChange({
         connected: false,
         error: message,
@@ -208,7 +209,7 @@ export class UltraLowLatencyStreamService {
       try {
         await UltraLowLatencyAudio.stopCapture();
       } catch (stopError) {
-        console.error('Failed to clean up failed native capture:', stopError);
+        Logger.error('Failed to clean up failed native capture:', stopError);
       }
       this.stopErrorListening();
       return false;
@@ -238,7 +239,7 @@ export class UltraLowLatencyStreamService {
       try {
         await UltraLowLatencyAudio.stopCapture();
       } catch (err) {
-        console.error('UltraLowLatencyAudio stopCapture error:', err);
+        Logger.error('UltraLowLatencyAudio stopCapture error:', err);
         stopSucceeded = false;
       }
     }

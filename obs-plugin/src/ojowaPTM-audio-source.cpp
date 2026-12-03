@@ -31,8 +31,9 @@
 #endif
 
 #include "ojowaPTM-audio-source.h"
-#include "ojowaPTM-audio-conversion.h"
-#include "ojowaPTM-protocol.h"
+#include <ojowaptm/audio_conversion.hpp>
+#include <ojowaptm/jitter_buffer.hpp>
+#include <ojowaptm/protocol.hpp>
 #include <obs-module.h>
 #include <obs.h>
 #include <media-io/audio-io.h>
@@ -47,8 +48,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdint>
-#include <deque>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -70,26 +70,27 @@ struct ojowaptm_audio_data {
     std::thread *discovery_thread;
     std::atomic<bool> running{false};
 
-    std::mutex queue_mutex;
-    std::mutex settings_mutex;
-
-    struct QueuedAudio {
-        std::vector<int16_t> samples;
-        std::size_t offset = 0;
-        std::chrono::steady_clock::time_point received_at;
-    };
-    std::deque<QueuedAudio> pcm_queue;
-    std::size_t queued_samples = 0;
+    ojowaptm::PcmJitterBuffer audio_buffer;
 
     // Connection status tracking
     std::atomic<bool> client_connected{false};
     std::atomic<uint16_t> listen_port{DEFAULT_OBS_PORT};
     std::atomic<uint16_t> bound_listen_port{0};
 
-    std::atomic<uint32_t> queue_depth_ms{0};
-    std::atomic<uint32_t> queue_age_ms{0};
-    std::atomic<uint64_t> dropped_frames{0};
     std::atomic<bool> unsupported_obs_format{false};
+};
+
+struct source_property_update {
+    obs_source_t *source;
+    std::string listener_status;
+    std::string connection_status;
+    std::string connected_ip;
+    std::string listener_error;
+    uint16_t bound_port;
+    uint32_t queue_depth_ms;
+    uint32_t queue_age_ms;
+    uint64_t dropped_frames;
+    bool unsupported_obs_format;
 };
 
 #ifdef _WIN32
@@ -212,6 +213,36 @@ static bool send_control_frame(socket_t fd, ojowaptm::FrameType type,
     return send_all(fd, bytes.data(), bytes.size(), running);
 }
 
+static void apply_source_properties(void *param)
+{
+    std::unique_ptr<source_property_update> update(
+        static_cast<source_property_update *>(param));
+    obs_data_t *settings = obs_source_get_settings(update->source);
+    obs_data_set_string(settings, "listener_status",
+                        update->listener_status.c_str());
+    obs_data_set_string(settings, "connection_status",
+                        update->connection_status.c_str());
+    obs_data_set_string(settings, "connected_ip", update->connected_ip.c_str());
+    obs_data_set_string(settings, "listener_error",
+                        update->listener_error.c_str());
+    obs_data_set_string(settings, "bound_port",
+                        std::to_string(update->bound_port).c_str());
+    obs_data_set_string(settings, "queue_depth_ms",
+                        std::to_string(update->queue_depth_ms).c_str());
+    obs_data_set_string(settings, "queue_age_ms",
+                        std::to_string(update->queue_age_ms).c_str());
+    obs_data_set_string(settings, "dropped_frames",
+                        std::to_string(update->dropped_frames).c_str());
+    obs_data_set_string(
+        settings, "audio_status",
+        update->unsupported_obs_format
+            ? "OBS output must be 48 kHz and have at most 8 channels"
+            : "s16le mono input at 48 kHz");
+    obs_source_update(update->source, settings);
+    obs_data_release(settings);
+    obs_source_release(update->source);
+}
+
 static void update_source_properties(ojowaptm_audio_data *data,
                                      const char *listener_status,
                                      const char *connection_status,
@@ -221,58 +252,36 @@ static void update_source_properties(ojowaptm_audio_data *data,
     if (!data->source)
         return;
 
-    std::lock_guard<std::mutex> lock(data->settings_mutex);
-    obs_data_t *settings = obs_source_get_settings(data->source);
-    obs_data_set_string(settings, "listener_status", listener_status);
-    obs_data_set_string(settings, "connection_status", connection_status);
-    obs_data_set_string(settings, "connected_ip", connected_ip);
-    obs_data_set_string(settings, "listener_error", listener_error);
-    obs_data_set_string(settings, "bound_port",
-                        std::to_string(data->bound_listen_port.load()).c_str());
-    obs_data_set_string(settings, "queue_depth_ms",
-                        std::to_string(data->queue_depth_ms.load()).c_str());
-    obs_data_set_string(settings, "queue_age_ms",
-                        std::to_string(data->queue_age_ms.load()).c_str());
-    obs_data_set_string(settings, "dropped_frames",
-                        std::to_string(data->dropped_frames.load()).c_str());
-    obs_data_set_string(
-        settings, "audio_status",
-        data->unsupported_obs_format.load()
-            ? "OBS output must be 48 kHz and have at most 8 channels"
-            : "s16le mono input at 48 kHz");
-    obs_source_update(data->source, settings);
-    obs_data_release(settings);
+    auto update = std::make_unique<source_property_update>();
+    update->source = obs_source_get_ref(data->source);
+    if (!update->source)
+        return;
+    update->listener_status = listener_status;
+    update->connection_status = connection_status;
+    update->connected_ip = connected_ip;
+    update->listener_error = listener_error;
+    update->bound_port = data->bound_listen_port.load();
+    update->queue_depth_ms = data->audio_buffer.depth_ms();
+    update->queue_age_ms = data->audio_buffer.age_ms();
+    update->dropped_frames = data->audio_buffer.dropped_frames();
+    update->unsupported_obs_format = data->unsupported_obs_format.load();
+
+    if (obs_in_task_thread(OBS_TASK_UI)) {
+        apply_source_properties(update.release());
+    } else {
+        obs_queue_task(OBS_TASK_UI, apply_source_properties, update.release(),
+                       false);
+    }
 }
 
 static bool enqueue_audio_frame(ojowaptm_audio_data *data,
                                const ojowaptm::Frame &frame)
 {
-    ojowaptm_audio_data::QueuedAudio queued;
-    queued.samples.resize(frame.payload.size() / sizeof(int16_t));
-    for (std::size_t i = 0; i < queued.samples.size(); ++i)
-        queued.samples[i] =
+    std::vector<int16_t> samples(frame.payload.size() / sizeof(int16_t));
+    for (std::size_t i = 0; i < samples.size(); ++i)
+        samples[i] =
             ojowaptm::decode_s16le_sample(frame.payload.data() + i * 2);
-    queued.received_at = std::chrono::steady_clock::now();
-
-    constexpr std::size_t max_queued_samples =
-        ojowaptm::kSampleRate * 250 / 1000;
-    std::lock_guard<std::mutex> lock(data->queue_mutex);
-    while (!data->pcm_queue.empty() &&
-           data->queued_samples + queued.samples.size() > max_queued_samples) {
-        const auto remaining = data->pcm_queue.front().samples.size() -
-                               data->pcm_queue.front().offset;
-        data->queued_samples -= remaining;
-        data->pcm_queue.pop_front();
-        data->dropped_frames.fetch_add(1);
-    }
-    if (queued.samples.size() > max_queued_samples)
-        return false;
-
-    data->queued_samples += queued.samples.size();
-    data->pcm_queue.push_back(std::move(queued));
-    data->queue_depth_ms.store(static_cast<uint32_t>(
-        data->queued_samples * 1000 / ojowaptm::kSampleRate));
-    return true;
+    return data->audio_buffer.enqueue(std::move(samples));
 }
 
 static void *net_thread_proc(void *param);
@@ -546,13 +555,7 @@ static void *net_thread_proc(void *param) {
 
         SOCK_CLOSE(client_fd);
         data->client_connected.store(false);
-        {
-            std::lock_guard<std::mutex> lock(data->queue_mutex);
-            data->pcm_queue.clear();
-            data->queued_samples = 0;
-            data->queue_depth_ms.store(0);
-        }
-        data->queue_age_ms.store(0);
+        data->audio_buffer.clear();
 
         if (protocol_error)
             update_source_properties(data, "Listening", "Protocol error", client_ip,
@@ -870,44 +873,10 @@ static bool ojowaptm_audio_render(void *data, uint64_t *ts_out,
 
     std::array<std::array<float, AUDIO_OUTPUT_FRAMES>, MAX_AUDIO_CHANNELS>
         output_samples{};
-    std::size_t written_frames = 0;
-    uint32_t queue_age_ms = 0;
-    {
-        std::lock_guard<std::mutex> lock(d->queue_mutex);
-        while (written_frames < AUDIO_OUTPUT_FRAMES && !d->pcm_queue.empty()) {
-            auto &queued = d->pcm_queue.front();
-            if (written_frames == 0) {
-                const auto age = std::chrono::steady_clock::now() -
-                                 queued.received_at;
-                queue_age_ms = static_cast<uint32_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(age)
-                        .count());
-            }
-
-            const std::size_t available = queued.samples.size() - queued.offset;
-            const std::size_t count = (std::min)(
-                available, AUDIO_OUTPUT_FRAMES - written_frames);
-            std::array<float *, MAX_AUDIO_CHANNELS> channel_buffers{};
-            for (std::size_t channel = 0; channel < channels; ++channel)
-                channel_buffers[channel] =
-                    output_samples[channel].data() + written_frames;
-            ojowaptm::mono_s16_to_planar(
-                queued.samples.data() + queued.offset, count,
-                channel_buffers.data(), channels);
-
-            queued.offset += count;
-            written_frames += count;
-            d->queued_samples -= count;
-            if (queued.offset == queued.samples.size())
-                d->pcm_queue.pop_front();
-        }
-        d->queue_depth_ms.store(static_cast<uint32_t>(
-            d->queued_samples * 1000 / ojowaptm::kSampleRate));
-    }
-
-    d->queue_age_ms.store(queue_age_ms);
-    if (written_frames == 0)
-        return false;
+    std::array<float *, MAX_AUDIO_CHANNELS> channel_buffers{};
+    for (std::size_t channel = 0; channel < channels; ++channel)
+        channel_buffers[channel] = output_samples[channel].data();
+    d->audio_buffer.read(channel_buffers.data(), AUDIO_OUTPUT_FRAMES, channels);
 
     for (std::size_t mix = 0; mix < MAX_AUDIO_MIXES; ++mix) {
         if ((mixers & (1u << mix)) == 0)

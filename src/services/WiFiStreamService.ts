@@ -7,6 +7,7 @@
 
 import TcpSocket from 'react-native-tcp-socket';
 import type { AudioConfig, ObsConnection, StreamErrorType } from '../types';
+import { Logger } from '../utils/Logger';
 import {
   AckTracker,
   encodeAudioFrame,
@@ -134,7 +135,7 @@ export class WiFiStreamService {
         retryLimit: MAX_RECONNECT_ATTEMPTS,
       });
       this.resolveInitialConnect(session, true);
-      console.log(
+      Logger.info(
         'Connected to OBS at',
         session.connection.host + ':' + session.connection.port
       );

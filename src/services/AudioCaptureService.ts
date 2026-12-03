@@ -4,6 +4,7 @@
 
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import type { AudioConfig, AudioSource, StreamErrorType } from '../types';
+import { Logger } from '../utils/Logger';
 
 type PcmCallback = (pcm: Int16Array) => void;
 type LevelCallback = (level: number) => void;
@@ -184,7 +185,7 @@ export class AudioCaptureService {
       onError(message, errorType);
     } else {
       void this.stopCapture().catch((error) => {
-        console.error('Failed to clean up after an audio capture error:', error);
+        Logger.error('Failed to clean up after an audio capture error:', error);
       });
     }
   }

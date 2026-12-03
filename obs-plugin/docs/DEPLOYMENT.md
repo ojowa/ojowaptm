@@ -49,13 +49,13 @@ Install these on your Windows machine:
 ### Build the Plugin DLL Only
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\deploy.ps1 -BuildOnly
+powershell -ExecutionPolicy Bypass -File obs-plugin\scripts\deploy.ps1 -BuildOnly
 ```
 
 ### Build + Package MSI
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
+powershell -ExecutionPolicy Bypass -File obs-plugin\scripts\deploy.ps1
 ```
 
 Produces: `obs-plugin/build/ojowaptm-obs-plugin-setup.msi`
@@ -63,7 +63,7 @@ Produces: `obs-plugin/build/ojowaptm-obs-plugin-setup.msi`
 ### Build + Install MSI to OBS
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\deploy.ps1 -Install
+powershell -ExecutionPolicy Bypass -File obs-plugin\scripts\deploy.ps1 -Install
 ```
 
 This silently installs the MSI (`/qn /norestart`) so the plugin is available in
@@ -72,7 +72,7 @@ OBS Studio immediately.
 ### Custom OBS Version
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\deploy.ps1 -ObsVersion 30.2.2
+powershell -ExecutionPolicy Bypass -File obs-plugin\scripts\deploy.ps1 -ObsVersion 30.2.2
 ```
 
 ## Git Tag Deployment (Recommended)
@@ -131,7 +131,7 @@ To rollback a release:
 | File | Purpose |
 |------|---------|
 | `.github/workflows/obs-plugin-ci.yml` | GitHub Actions CI/CD pipeline |
-| `tools/deploy.ps1` | Local build + deploy script |
-| `obs-plugin/CMakePresets.json` | CMake build preset (`windows-x64`) |
-| `obs-plugin/ojowaptm-obs-plugin.wxs` | WiX MSI source |
-| `obs-plugin/CMakeLists.txt` | CMake build configuration |
+| `scripts/deploy.ps1` | Local build + deploy script |
+| `CMakePresets.json` | CMake build preset (`windows-x64`) |
+| `ojowaptm-obs-plugin.wxs` | WiX MSI source |
+| `CMakeLists.txt` | CMake build configuration |

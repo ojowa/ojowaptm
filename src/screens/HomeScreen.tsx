@@ -28,6 +28,7 @@ import {
 } from '../services/WiFiStreamService';
 import { UltraLowLatencyStreamService } from '../services/UltraLowLatencyStreamService';
 import StreamingScreen from './StreamingScreen';
+import { Logger } from '../utils/Logger';
 import type {
   AudioConfig,
   AudioSource,
@@ -263,7 +264,7 @@ export default function HomeScreen() {
       }
     }).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      console.error('Unexpected stream cleanup failure:', error);
+      Logger.error('Unexpected stream cleanup failure:', error);
       if (mountedRef.current) {
         setState((prev) => ({
           ...prev,
@@ -530,7 +531,7 @@ export default function HomeScreen() {
       try {
         ObsDiscovery.stopDiscovery(scan.id);
       } catch (error) {
-        console.error('Could not cancel OBS discovery scan:', error);
+        Logger.error('Could not cancel OBS discovery scan:', error);
       }
     }
     if (mountedRef.current) setIsDiscovering(false);
@@ -547,7 +548,7 @@ export default function HomeScreen() {
       try {
         ObsDiscovery.stopDiscovery(scan.id);
       } catch (error) {
-        console.error('Could not finalize OBS discovery scan:', error);
+        Logger.error('Could not finalize OBS discovery scan:', error);
       }
     }
     if (mountedRef.current) setIsDiscovering(false);
@@ -617,7 +618,7 @@ export default function HomeScreen() {
       Alert.alert('Connection Test', `OBS responded in ${rttMs.toFixed(1)} ms round-trip time.`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.error('Connection test error:', message);
+      Logger.error('Connection test error:', message);
       Alert.alert('Connection Test Failed', message);
     } finally {
       if (mountedRef.current) {

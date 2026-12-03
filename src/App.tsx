@@ -1,6 +1,7 @@
 import React, { Component, ErrorInfo } from 'react';
 import { StyleSheet, View, Text, Button } from 'react-native';
 import HomeScreen from './screens/HomeScreen';
+import { Logger } from './utils/Logger';
 
 // T23: Global JS error boundary to prevent red screen crashes
 class ErrorBoundary extends Component<{ children: React.ReactNode }, { hasError: boolean; error: string | null }> {
@@ -14,7 +15,7 @@ class ErrorBoundary extends Component<{ children: React.ReactNode }, { hasError:
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('ojowaPTM caught JS error:', error, errorInfo.componentStack);
+    Logger.error('Caught JS error:', error, errorInfo.componentStack);
   }
 
   render() {

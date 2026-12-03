@@ -13,13 +13,11 @@ on:
     paths:
       - 'obs-plugin/**'
       - '.github/workflows/obs-plugin-ci.yml'
-      - 'tools/**'
   pull_request:
     branches: [ main ]
     paths:
       - 'obs-plugin/**'
       - '.github/workflows/obs-plugin-ci.yml'
-      - 'tools/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

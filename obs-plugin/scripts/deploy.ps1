@@ -4,9 +4,9 @@
 # Builds the ojowaPTM OBS plugin and installs/packages the MSI installer.
 #
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File tools\deploy.ps1 -Install
-#   powershell -ExecutionPolicy Bypass -File tools\deploy.ps1 -BuildOnly
-#   powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
+#   powershell -ExecutionPolicy Bypass -File obs-plugin\scripts\deploy.ps1 -Install
+#   powershell -ExecutionPolicy Bypass -File obs-plugin\scripts\deploy.ps1 -BuildOnly
+#   powershell -ExecutionPolicy Bypass -File obs-plugin\scripts\deploy.ps1
 #
 # Parameters:
 #   -Install       After building, install the MSI silently
@@ -25,14 +25,14 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-$RepoRoot   = Resolve-Path "$PSScriptRoot\.."
-$PluginDir  = Join-Path $RepoRoot "obs-plugin"
+$PluginDir  = Resolve-Path "$PSScriptRoot\.."
+$RepoRoot   = Resolve-Path "$PluginDir\.."
 $PluginBuild= Join-Path $PluginDir "build"
 $ObsInstall = Join-Path $RepoRoot "obs-install"
 $MsiOut     = Join-Path $PluginBuild $MsiName
 
 Write-Host "=========================================================" -ForegroundColor Cyan
-Write-Host "  ojowaPTM OBS Plugin — Deploy" -ForegroundColor Cyan
+Write-Host "  ojowaPTM OBS Plugin - Deploy" -ForegroundColor Cyan
 Write-Host "=========================================================" -ForegroundColor Cyan
 Write-Host "RepoRoot : $RepoRoot"
 Write-Host "OBS Ver  : $ObsVersion"
@@ -41,8 +41,7 @@ Write-Host "BuildOnly: $BuildOnly"
 Write-Host ""
 
 function Test-Cmd($name, $path) {
-    if (-not (Test-Path $path)) { Write-Warning "MISSING $name: $path" }
-    else { Write-Host "OK   $name -> $path" }
+    if (-not (Test-Path $path)) { Write-Warning "MISSING ${name}: $path" } else { Write-Host "OK   ${name} -> $path" }
 }
 
 $cmake = Get-Command cmake -ErrorAction SilentlyContinue
@@ -55,7 +54,7 @@ if (-not $wix) {
     if (-not (Test-Path $wixPath)) { throw "WiX Toolset v7 (wix.exe) is required" }
     $env:PATH += ";" + (Split-Path $wixPath -Parent)
 }
-else { Write-Host "OK   wix.exe -> $($wix.Source)" }
+if ($wix) { Write-Host ("OK   wix.exe -> {0}" -f $wix.Source) }
 
 Write-Host ""
 
@@ -93,7 +92,7 @@ Write-Host "[2/3] Packaging MSI ..." -ForegroundColor Yellow
 $wixBin = "$env:ProgramFiles\WiX Toolset v7.0\bin"
 $pluginTargetDir = Join-Path (Split-Path $pluginDll) ""
 & (Join-Path $wixBin "wix.exe") build `
-    "obs-plugin/ojowaptm-obs-plugin.wxs" `
+    (Join-Path $PluginDir "ojowaptm-obs-plugin.wxs") `
     "-dPluginTargetDir=$pluginTargetDir" `
     -out $MsiOut 2>&1 | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { throw "wix.exe build failed" }

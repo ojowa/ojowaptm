@@ -1,8 +1,8 @@
 # Generate MSVC import libraries (.lib) from obs-deps DLLs using dumpbin + lib.exe.
-# Usage: powershell -ExecutionPolicy Bypass -File tools/generate-import-libs.ps1 -DepsRoot <path-to-obs-deps-extracted> -OutDir <lib-output-dir>
+# Usage: powershell -ExecutionPolicy Bypass -File obs-plugin/scripts/generate-import-libs.ps1 -DepsRoot <path-to-obs-deps-extracted> -OutDir <lib-output-dir>
 param(
-    [string]$DepsRoot = (Resolve-Path "obs-deps/extracted"),
-    [string]$OutDir   = (Resolve-Path "ci-libs/obs-deps-lib"),
+    [string]$DepsRoot = (Join-Path $PSScriptRoot "..\obs-deps\extracted"),
+    [string]$OutDir   = (Join-Path $PSScriptRoot "..\ci-libs\obs-deps-lib"),
     [string]$VcBin    = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64"
 )
 
