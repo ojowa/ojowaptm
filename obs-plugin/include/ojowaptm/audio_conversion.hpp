@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,6 +19,20 @@ inline int16_t decode_s16le_sample(const uint8_t *bytes) noexcept
 inline float s16_to_float(int16_t sample) noexcept
 {
     return static_cast<float>(sample) / 32768.0f;
+}
+
+inline float s16_rms_level(const int16_t *samples,
+                           std::size_t sample_count) noexcept
+{
+    if (!samples || sample_count == 0)
+        return 0.0f;
+
+    double sum = 0.0;
+    for (std::size_t i = 0; i < sample_count; ++i) {
+        const double sample = s16_to_float(samples[i]);
+        sum += sample * sample;
+    }
+    return static_cast<float>(std::sqrt(sum / sample_count));
 }
 
 inline void mono_s16_to_planar(const int16_t *samples, std::size_t sample_count,

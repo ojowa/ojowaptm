@@ -5,7 +5,7 @@
  * Bypasses JS bridge entirely for audio data path.
  * 
  * Architecture:
- *   Mic → AudioRecord (5ms) → Native TCP → OBS Plugin
+ *   Mic → AudioRecord (5ms) → Native WebSocket → OBS Plugin
  *   No JS bridge, no Base64, no event loop scheduling
  *   Round-trip time is measured from the matching OBS acknowledgement.
  */
@@ -27,7 +27,6 @@ const { UltraLowLatencyAudio } = NativeModules as {
     stopCapture(): Promise<void>;
     isCapturing(): boolean;
     getFramesSent(): number;
-    testConnection(host: string, port: number): Promise<number>;
   }
 };
 
@@ -39,6 +38,7 @@ type StateChange = (state: {
   errorType: StreamErrorType | null;
   nativeError: string | null;
   lastRttMs?: number | null;
+  level?: number;
 }) => void;
 
 type CaptureError = {
@@ -53,6 +53,7 @@ export class UltraLowLatencyStreamService {
   private static errorEmitter: NativeEventEmitter | null = null;
   private static errorSubscription: EmitterSubscription | null = null;
   private static rttSubscription: EmitterSubscription | null = null;
+  private static levelSubscription: EmitterSubscription | null = null;
   private static lastCaptureError: CaptureError | null = null;
   private static operationGeneration = 0;
 
@@ -140,13 +141,29 @@ export class UltraLowLatencyStreamService {
         });
       }
     );
+    this.levelSubscription = this.errorEmitter.addListener(
+      'onAudioLevel',
+      (params: { level?: number }) => {
+        if (typeof params?.level !== 'number' || !Number.isFinite(params.level)) return;
+        if (!this.isStreaming || !UltraLowLatencyAudio?.isCapturing()) return;
+        this.onStateChange?.({
+          connected: true,
+          error: null,
+          errorType: null,
+          nativeError: null,
+          level: Math.min(1, Math.max(0, params.level)),
+        });
+      }
+    );
   }
 
   private static stopErrorListening(): void {
     this.errorSubscription?.remove();
     this.rttSubscription?.remove();
+    this.levelSubscription?.remove();
     this.errorSubscription = null;
     this.rttSubscription = null;
+    this.levelSubscription = null;
     this.errorEmitter = null;
   }
 
@@ -223,13 +240,6 @@ export class UltraLowLatencyStreamService {
 
   static isConnected(): boolean {
     return UltraLowLatencyStreamService.isStreaming && (UltraLowLatencyAudio?.isCapturing() ?? false);
-  }
-
-  static async testConnection(connection: ObsConnection): Promise<number> {
-    if (!UltraLowLatencyAudio) {
-      throw new Error('UltraLowLatencyAudio native module not available');
-    }
-    return UltraLowLatencyAudio.testConnection(connection.host, connection.port);
   }
 
   static async disconnect(): Promise<boolean> {

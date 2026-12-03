@@ -22,6 +22,7 @@ set(OBS_INSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../obs-install" CACHE PATH
 set(OBS_INCLUDE_DIR "" CACHE PATH "Directory containing obs.h")
 set(OBS_CONFIG_INCLUDE_DIR "" CACHE PATH "Directory containing generated obsconfig.h")
 set(OBS_W32_PTHREADS_INCLUDE_DIR "" CACHE PATH "Directory containing w32-pthreads headers")
+set(OBS_DEPS_DIR "" CACHE PATH "OBS dependency prefix containing WebSocket++ and Asio")
 
 if(NOT OBS_INCLUDE_DIR)
     set(OBS_INCLUDE_DIR "${OBS_SOURCE_DIR}/libobs")
@@ -32,6 +33,15 @@ endif()
 if(NOT OBS_W32_PTHREADS_INCLUDE_DIR)
     set(OBS_W32_PTHREADS_INCLUDE_DIR "${OBS_SOURCE_DIR}/deps/w32-pthreads")
 endif()
+
+file(GLOB OBS_DEPS_INCLUDE_HINTS "${OBS_SOURCE_DIR}/.deps/obs-deps-*/include")
+if(OBS_DEPS_DIR)
+    list(PREPEND OBS_DEPS_INCLUDE_HINTS "${OBS_DEPS_DIR}/include")
+endif()
+find_path(WEBSOCKETPP_INCLUDE_DIR websocketpp/server.hpp
+    HINTS ${OBS_DEPS_INCLUDE_HINTS})
+find_path(ASIO_INCLUDE_DIR asio.hpp
+    HINTS ${OBS_DEPS_INCLUDE_HINTS})
 
 find_library(OBS_LIBRARY NAMES obs obs.lib
     HINTS "${OBS_INSTALL_DIR}/bin/64bit"
@@ -47,6 +57,11 @@ endif()
 if(NOT EXISTS "${OBS_INCLUDE_DIR}/obs.h")
     message(FATAL_ERROR "obs.h not found at ${OBS_INCLUDE_DIR}; set OBS_INCLUDE_DIR.")
 endif()
+if(NOT WEBSOCKETPP_INCLUDE_DIR OR NOT ASIO_INCLUDE_DIR)
+    message(FATAL_ERROR
+        "WebSocket++ and standalone Asio headers were not found. Set OBS_DEPS_DIR "
+        "to the OBS dependency prefix containing include/websocketpp and include/asio.hpp.")
+endif()
 
 message(STATUS "Found OBS headers at ${OBS_INCLUDE_DIR}")
 message(STATUS "Found OBS library at ${OBS_LIBRARY}")
@@ -60,8 +75,17 @@ include_directories(
 
 add_library(ojowaPTM-obs MODULE
     src/ojowaPTM-audio-source.cpp
+    src/audio_websocket_server.cpp
 )
 
+target_include_directories(ojowaPTM-obs PRIVATE
+    "${WEBSOCKETPP_INCLUDE_DIR}"
+    "${ASIO_INCLUDE_DIR}"
+)
+target_compile_definitions(ojowaPTM-obs PRIVATE
+    ASIO_STANDALONE
+    _WEBSOCKETPP_CPP11_STL_
+)
 target_link_libraries(ojowaPTM-obs PRIVATE ${OBS_LIBRARY})
 
 set_target_properties(ojowaPTM-obs PROPERTIES

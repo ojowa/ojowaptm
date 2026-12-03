@@ -68,5 +68,5 @@ export const AUDIO_SOURCE_OPTIONS: { value: AudioSource; label: string }[] = [
   { value: 'camcorder', label: 'Camcorder' },
 ];
 
-export const DEFAULT_OBS_PORT = 8765;
+export const DEFAULT_OBS_PORT = 4455;
 export const DEFAULT_DISCOVERY_PORT = 8766;

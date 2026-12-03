@@ -253,7 +253,9 @@ jobs:
         shell: pwsh
         run: |
           # Use CMake preset for plugin configuration
-          cmake --preset windows-x64 -S obs-plugin -B obs-plugin/build -DCMAKE_PREFIX_PATH="$env:GITHUB_WORKSPACE/obs-install"
+          cmake --preset windows-x64 -S obs-plugin -B obs-plugin/build `
+            -DCMAKE_PREFIX_PATH="$env:GITHUB_WORKSPACE/obs-install" `
+            -DOBS_DEPS_DIR="$env:OBS_DepsPath64"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "OjowaPTM plugin configure complete"
 
@@ -380,7 +382,7 @@ jobs:
             4. Add "ojowaPTM Microphone" as an audio source in OBS
 
             ### Protocol
-            The plugin listens on TCP port 8765 and expects the OPTM stream format from the ojowaPTM mobile app.
+            The plugin listens for the `ojowaptm-audio-v1` WebSocket subprotocol on port 4455 by default. Audio uses binary messages with a little-endian sequence number followed by mono s16le PCM. UDP discovery remains on port 8766.
           files: ./dist/*.msi
           draft: false
           prerelease: false

@@ -14,24 +14,27 @@ import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
 
-import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import okio.ByteString;
 
 public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
@@ -41,20 +44,21 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
     private static final int CHUNK_MS = 5;
 
-    private static final byte[] MAGIC = new byte[] {0x4f, 0x50, 0x54, 0x4d};
-    private static final int PROTOCOL_VERSION = 1;
-    private static final int HEADER_SIZE = 24;
-    private static final int AUDIO_FRAME = 1;
-    private static final int PING_FRAME = 2;
-    private static final int ACK_FRAME = 3;
-    private static final int PONG_FRAME = 4;
+    private static final String WEBSOCKET_SUBPROTOCOL = "ojowaptm-audio-v1";
+    private static final String WEBSOCKET_PATH = "/audio";
+    private static final int SEQUENCE_SIZE = 4;
     private static final int MAX_PAYLOAD_SIZE = 8192;
     private static final int MAX_PENDING_ACKS = 256;
     private static final int MAX_QUEUED_AUDIO_FRAMES = 4;
     private static final int CONNECT_TIMEOUT_MS = 2000;
     private static final int ACK_TIMEOUT_MS = 2000;
-    private static final int SOCKET_READ_TIMEOUT_MS = 500;
     private static final int THREAD_STOP_TIMEOUT_MS = 5000;
+    private static final long AUDIO_LEVEL_INTERVAL_MS = 50;
+    private static final OkHttpClient WEB_SOCKET_CLIENT = new OkHttpClient.Builder()
+        .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .build();
 
     private final ReactApplicationContext reactContext;
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
@@ -69,13 +73,11 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
     private Thread captureThread;
     private Thread networkThread;
-    private Thread ackReaderThread;
     private volatile AudioRecord audioRecord;
-    private volatile Socket socket;
-    private volatile OutputStream outputStream;
+    private volatile WebSocket webSocket;
     private volatile int selectedAudioSource = MediaRecorder.AudioSource.MIC;
     private volatile String serverHost = "";
-    private volatile int serverPort = 8765;
+    private volatile int serverPort = 4455;
 
     private static final class AudioPacket {
         final int sequence;
@@ -187,15 +189,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
                 throw new IOException("AudioRecord failed to initialize (state=" + state + ")");
             }
 
-            Socket newSocket = new Socket();
-            socket = newSocket;
-            newSocket.setTcpNoDelay(true);
-            newSocket.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
-            newSocket.connect(
-                new InetSocketAddress(serverHost, serverPort),
-                CONNECT_TIMEOUT_MS
-            );
-            outputStream = newSocket.getOutputStream();
+            connectWebSocket();
 
             audioQueue.clear();
             pendingAcks.clear();
@@ -211,15 +205,13 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             isRunning.set(true);
 
             networkThread = new Thread(this::networkLoop, "UltraLowLatency-Network");
-            ackReaderThread = new Thread(this::ackReaderLoop, "UltraLowLatency-ACK");
             captureThread = new Thread(
                 () -> captureLoop(recorder, new byte[chunkBytes]),
                 "UltraLowLatency-Capture"
             );
             networkThread.start();
-            ackReaderThread.start();
             captureThread.start();
-            Log.i(TAG, "Protocol v1 audio streaming started");
+            Log.i(TAG, "WebSocket audio streaming started");
             promise.resolve(null);
         } catch (Exception e) {
             isRunning.set(false);
@@ -233,6 +225,10 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     }
 
     private void captureLoop(AudioRecord recorder, byte[] audioBuffer) {
+        double accumulatedSquares = 0.0;
+        long accumulatedSamples = 0;
+        long lastLevelEventAt = SystemClock.elapsedRealtime();
+
         while (isRunning.get()) {
             int read = recorder.read(audioBuffer, 0, audioBuffer.length);
             if (read < 0) {
@@ -254,7 +250,26 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             int sequence = nextSequence.getAndIncrement();
             byte[] pcm = Arrays.copyOf(audioBuffer, read);
             if (isMuted.get()) Arrays.fill(pcm, (byte) 0);
-            byte[] frame = buildAudioFrame(sequence, pcm);
+            for (int i = 0; i < read; i += 2) {
+                int sample = (pcm[i] & 0xff) | ((pcm[i + 1] & 0xff) << 8);
+                if (sample >= 0x8000) sample -= 0x10000;
+                double normalized = sample / 32768.0;
+                accumulatedSquares += normalized * normalized;
+                accumulatedSamples += 1;
+            }
+
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastLevelEventAt >= AUDIO_LEVEL_INTERVAL_MS) {
+                double rms = accumulatedSamples == 0
+                    ? 0.0
+                    : Math.sqrt(accumulatedSquares / accumulatedSamples);
+                sendAudioLevel(Math.min(1.0, rms * 6.0));
+                accumulatedSquares = 0.0;
+                accumulatedSamples = 0;
+                lastLevelEventAt = now;
+            }
+
+            byte[] frame = buildAudioMessage(sequence, pcm);
             AudioPacket packet = new AudioPacket(sequence, read / 2, frame);
             if (!audioQueue.offer(packet)) {
                 audioQueue.poll();
@@ -268,106 +283,156 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
         Log.i(TAG, "Capture worker stopped");
     }
 
+    private void connectWebSocket() throws Exception {
+        CountDownLatch opened = new CountDownLatch(1);
+        AtomicReference<IOException> handshakeFailure = new AtomicReference<>();
+        String host = serverHost.contains(":") &&
+            !(serverHost.startsWith("[") && serverHost.endsWith("]"))
+            ? "[" + serverHost + "]"
+            : serverHost;
+        Request request = new Request.Builder()
+            .url("ws://" + host + ":" + serverPort + WEBSOCKET_PATH)
+            .addHeader("Sec-WebSocket-Protocol", WEBSOCKET_SUBPROTOCOL)
+            .build();
+
+        WebSocket connectingSocket = WEB_SOCKET_CLIENT.newWebSocket(
+            request,
+            new WebSocketListener() {
+                @Override
+                public void onOpen(WebSocket socket, Response response) {
+                    if (!WEBSOCKET_SUBPROTOCOL.equals(
+                            response.header("Sec-WebSocket-Protocol"))) {
+                        handshakeFailure.set(new IOException(
+                            "OBS did not select the required audio WebSocket subprotocol"
+                        ));
+                        socket.close(1002, "Unsupported audio subprotocol");
+                    } else {
+                        webSocket = socket;
+                    }
+                    opened.countDown();
+                }
+
+                @Override
+                public void onMessage(WebSocket socket, ByteString bytes) {
+                    handleAcknowledgement(bytes);
+                }
+
+                @Override
+                public void onMessage(WebSocket socket, String text) {
+                    signalFailure("OBS sent a text message instead of a binary acknowledgement");
+                }
+
+                @Override
+                public void onFailure(
+                    WebSocket socket,
+                    Throwable error,
+                    Response response
+                ) {
+                    if (opened.getCount() > 0) {
+                        handshakeFailure.set(new IOException(
+                            "WebSocket connection failed: " + error.getMessage(),
+                            error
+                        ));
+                        opened.countDown();
+                    } else if (isRunning.get()) {
+                        signalFailure("WebSocket connection failed: " + error.getMessage());
+                    }
+                }
+
+                @Override
+                public void onClosed(WebSocket socket, int code, String reason) {
+                    if (opened.getCount() > 0) {
+                        handshakeFailure.set(new IOException(
+                            reason.isEmpty()
+                                ? "OBS closed the WebSocket during connection"
+                                : reason
+                        ));
+                        opened.countDown();
+                    } else if (isRunning.get()) {
+                        signalFailure(
+                            reason.isEmpty()
+                                ? "OBS closed the WebSocket connection"
+                                : "OBS closed the WebSocket connection: " + reason
+                        );
+                    }
+                }
+            }
+        );
+
+        boolean connected;
+        try {
+            connected = opened.await(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            connectingSocket.cancel();
+            throw error;
+        }
+        if (!connected) {
+            connectingSocket.cancel();
+            throw new IOException("WebSocket handshake timed out");
+        }
+        IOException error = handshakeFailure.get();
+        if (error != null) {
+            connectingSocket.cancel();
+            throw error;
+        }
+        if (webSocket == null) {
+            connectingSocket.cancel();
+            throw new IOException("WebSocket handshake completed without an active socket");
+        }
+    }
+
     private void networkLoop() {
-        OutputStream stream = outputStream;
-        if (stream == null) {
-            signalFailure("Audio socket output stream is unavailable");
+        WebSocket currentWebSocket = webSocket;
+        if (currentWebSocket == null) {
+            signalFailure("Audio WebSocket is unavailable");
             return;
         }
         while (isRunning.get()) {
             try {
                 AudioPacket packet = audioQueue.poll(100, TimeUnit.MILLISECONDS);
-                if (packet == null) continue;
+                if (packet == null) {
+                    if (hasTimedOutAck()) break;
+                    continue;
+                }
                 if (pendingAcks.size() >= MAX_PENDING_ACKS) {
                     signalFailure("OBS acknowledgements are not keeping up");
                     break;
                 }
 
                 pendingAcks.put(packet.sequence, SystemClock.elapsedRealtimeNanos());
-                stream.write(packet.bytes);
-                stream.flush();
+                if (!currentWebSocket.send(ByteString.of(packet.bytes))) {
+                    pendingAcks.remove(packet.sequence);
+                    signalFailure("WebSocket rejected an audio message");
+                    break;
+                }
                 framesSent.addAndGet(packet.sampleFrames);
             } catch (InterruptedException e) {
                 if (isRunning.get()) Thread.currentThread().interrupt();
                 break;
             } catch (Exception e) {
-                if (isRunning.get()) signalFailure("Socket write failed: " + e.getMessage());
+                if (isRunning.get()) {
+                    signalFailure("WebSocket send failed: " + e.getMessage());
+                }
                 break;
             }
         }
         Log.i(TAG, "Network worker stopped; dropped frames=" + droppedAudioFrames.get());
     }
 
-    private void ackReaderLoop() {
-        Socket currentSocket = socket;
-        if (currentSocket == null) {
-            signalFailure("Audio socket is unavailable for acknowledgements");
+    private void handleAcknowledgement(ByteString message) {
+        if (message.size() != SEQUENCE_SIZE) {
+            signalFailure("OBS sent an invalid audio acknowledgement");
             return;
         }
-        byte[] buffer = new byte[64 * 1024];
-        byte[] readBuffer = new byte[4096];
-        int buffered = 0;
-        try {
-            InputStream input = currentSocket.getInputStream();
-            while (isRunning.get()) {
-                try {
-                    int count = input.read(readBuffer);
-                    if (count < 0) throw new IOException("OBS closed the connection");
-                    if (count == 0) continue;
-                    if (count > buffer.length - buffered) {
-                        throw new IOException("OBS response buffer exceeded its limit");
-                    }
-                    System.arraycopy(readBuffer, 0, buffer, buffered, count);
-                    buffered += count;
-
-                    while (buffered >= HEADER_SIZE) {
-                        validateControlResponse(buffer, buffered);
-                        ByteBuffer header = ByteBuffer.wrap(buffer, 0, HEADER_SIZE)
-                            .order(ByteOrder.LITTLE_ENDIAN);
-                        int frameType = header.get(5) & 0xff;
-                        int sequence = header.getInt(8);
-                        Long sentAt = pendingAcks.remove(sequence);
-                        if (sentAt != null) {
-                            double rttMs =
-                                (SystemClock.elapsedRealtimeNanos() - sentAt) / 1_000_000.0;
-                            sendRtt(sequence, frameType, rttMs);
-                        }
-                        buffered -= HEADER_SIZE;
-                        System.arraycopy(buffer, HEADER_SIZE, buffer, 0, buffered);
-                    }
-                } catch (SocketTimeoutException timeout) {
-                    if (hasTimedOutAck()) break;
-                }
-            }
-        } catch (Exception e) {
-            if (isRunning.get()) signalFailure("OBS response read failed: " + e.getMessage());
-        }
-        Log.i(TAG, "ACK reader stopped");
-    }
-
-    private void validateControlResponse(byte[] bytes, int available) throws IOException {
-        if (bytes[0] != MAGIC[0] || bytes[1] != MAGIC[1] ||
-            bytes[2] != MAGIC[2] || bytes[3] != MAGIC[3]) {
-            throw new IOException("OBS response has invalid frame magic");
-        }
-        ByteBuffer header = ByteBuffer.wrap(bytes, 0, HEADER_SIZE)
-            .order(ByteOrder.LITTLE_ENDIAN);
-        if ((header.get(4) & 0xff) != PROTOCOL_VERSION) {
-            throw new IOException("OBS response uses an unsupported protocol version");
-        }
-        int frameType = header.get(5) & 0xff;
-        if (frameType != ACK_FRAME && frameType != PONG_FRAME) {
-            throw new IOException("OBS sent an unexpected frame type: " + frameType);
-        }
-        if ((header.getShort(6) & 0xffff) != HEADER_SIZE) {
-            throw new IOException("OBS response has an invalid header size");
-        }
-        if (header.getInt(12) != 0 || header.getInt(16) != 0 ||
-            header.getShort(20) != 0 || header.getShort(22) != 0) {
-            throw new IOException("OBS control response contains payload or audio fields");
-        }
-        if (available < HEADER_SIZE) {
-            throw new IOException("OBS response header is incomplete");
+        int sequence = ByteBuffer.wrap(message.toByteArray())
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .getInt();
+        Long sentAt = pendingAcks.remove(sequence);
+        if (sentAt != null) {
+            double rttMs =
+                (SystemClock.elapsedRealtimeNanos() - sentAt) / 1_000_000.0;
+            sendRtt(sequence, rttMs);
         }
     }
 
@@ -385,7 +450,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     private void signalFailure(String message) {
         if (!isRunning.compareAndSet(true, false)) return;
         Log.e(TAG, message);
-        closeSocket();
+        closeWebSocket();
         AudioRecord recorder = audioRecord;
         if (recorder != null) {
             try {
@@ -410,7 +475,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
     private synchronized boolean stopAndReleaseResources() {
         isRunning.set(false);
-        closeSocket();
+        closeWebSocket();
 
         AudioRecord recorder = audioRecord;
         if (recorder != null) {
@@ -425,30 +490,19 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
         boolean captureStopped = joinWorker(captureThread);
         boolean networkStopped = joinWorker(networkThread);
-        boolean ackReaderStopped = joinWorker(ackReaderThread);
-        if (!captureStopped || !networkStopped || !ackReaderStopped) {
+        if (!captureStopped || !networkStopped) {
             return false;
         }
         captureThread = null;
         networkThread = null;
-        ackReaderThread = null;
 
         if (recorder != null) {
             recorder.release();
             audioRecord = null;
         }
-        OutputStream stream = outputStream;
-        outputStream = null;
-        if (stream != null) {
-            try {
-                stream.close();
-            } catch (IOException e) {
-                Log.w(TAG, "Closing audio output stream failed", e);
-            }
-        }
         audioQueue.clear();
         pendingAcks.clear();
-        socket = null;
+        webSocket = null;
         return true;
     }
 
@@ -468,15 +522,11 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
         return true;
     }
 
-    private void closeSocket() {
-        Socket current = socket;
-        socket = null;
+    private void closeWebSocket() {
+        WebSocket current = webSocket;
+        webSocket = null;
         if (current != null) {
-            try {
-                current.close();
-            } catch (IOException e) {
-                Log.w(TAG, "Closing audio socket failed", e);
-            }
+            if (!current.close(1000, "Audio capture stopped")) current.cancel();
         }
     }
 
@@ -487,81 +537,124 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             return;
         }
         Thread testThread = new Thread(() -> {
-            try (Socket testSocket = new Socket()) {
-                testSocket.setTcpNoDelay(true);
-                testSocket.setSoTimeout(CONNECT_TIMEOUT_MS);
-                testSocket.connect(
-                    new InetSocketAddress(host.trim(), port),
-                    CONNECT_TIMEOUT_MS
-                );
-                DataInputStream input = new DataInputStream(testSocket.getInputStream());
-                OutputStream output = testSocket.getOutputStream();
-                int sequence = 1;
-                long sentAt = SystemClock.elapsedRealtimeNanos();
-                output.write(buildControlFrame(PING_FRAME, sequence));
-                output.flush();
+            CountDownLatch acknowledged = new CountDownLatch(1);
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            AtomicLong sentAt = new AtomicLong(0);
+            String requestHost = host.trim().contains(":") &&
+                !(host.trim().startsWith("[") && host.trim().endsWith("]"))
+                ? "[" + host.trim() + "]"
+                : host.trim();
+            Request request = new Request.Builder()
+                .url("ws://" + requestHost + ":" + port + WEBSOCKET_PATH)
+                .addHeader("Sec-WebSocket-Protocol", WEBSOCKET_SUBPROTOCOL)
+                .build();
+            WebSocket testSocket = WEB_SOCKET_CLIENT.newWebSocket(
+                request,
+                new WebSocketListener() {
+                    @Override
+                    public void onOpen(WebSocket socket, Response response) {
+                        if (!WEBSOCKET_SUBPROTOCOL.equals(
+                                response.header("Sec-WebSocket-Protocol"))) {
+                            failure.set(new IOException(
+                                "OBS did not select the required audio WebSocket subprotocol"
+                            ));
+                            acknowledged.countDown();
+                            socket.close(1002, "Unsupported audio subprotocol");
+                            return;
+                        }
+                        sentAt.set(SystemClock.elapsedRealtimeNanos());
+                        byte[] silence = new byte[] {0, 0};
+                        if (!socket.send(ByteString.of(buildAudioMessage(1, silence)))) {
+                            failure.set(new IOException("WebSocket rejected the test message"));
+                            acknowledged.countDown();
+                        }
+                    }
 
-                byte[] response = new byte[HEADER_SIZE];
-                input.readFully(response);
-                validateControlResponse(response, response.length);
-                ByteBuffer header = ByteBuffer.wrap(response).order(ByteOrder.LITTLE_ENDIAN);
-                if ((header.get(5) & 0xff) != PONG_FRAME ||
-                    header.getInt(8) != sequence) {
-                    throw new IOException("OBS returned a mismatched ping response");
+                    @Override
+                    public void onMessage(WebSocket socket, ByteString message) {
+                        if (message.size() != SEQUENCE_SIZE ||
+                            ByteBuffer.wrap(message.toByteArray())
+                                .order(ByteOrder.LITTLE_ENDIAN)
+                                .getInt() != 1) {
+                            failure.set(new IOException("OBS returned an invalid test acknowledgement"));
+                        }
+                        acknowledged.countDown();
+                    }
+
+                    @Override
+                    public void onMessage(WebSocket socket, String text) {
+                        failure.set(new IOException(
+                            "OBS sent a text message instead of a binary acknowledgement"
+                        ));
+                        acknowledged.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(
+                        WebSocket socket,
+                        Throwable error,
+                        Response response
+                    ) {
+                        failure.set(new IOException(
+                            "WebSocket connection test failed: " + error.getMessage(),
+                            error
+                        ));
+                        acknowledged.countDown();
+                    }
+
+                    @Override
+                    public void onClosed(WebSocket socket, int code, String reason) {
+                        if (acknowledged.getCount() > 0) {
+                            failure.set(new IOException(
+                                reason.isEmpty()
+                                    ? "OBS closed the test WebSocket"
+                                    : reason
+                            ));
+                            acknowledged.countDown();
+                        }
+                    }
                 }
-                double rttMs =
-                    (SystemClock.elapsedRealtimeNanos() - sentAt) / 1_000_000.0;
+            );
+            try {
+                if (!acknowledged.await(
+                        CONNECT_TIMEOUT_MS + ACK_TIMEOUT_MS,
+                        TimeUnit.MILLISECONDS)) {
+                    throw new IOException("Timed out waiting for an OBS audio acknowledgement");
+                }
+                Exception error = failure.get();
+                if (error != null) throw error;
+                double rttMs = (SystemClock.elapsedRealtimeNanos() - sentAt.get()) /
+                    1_000_000.0;
                 promise.resolve(rttMs);
             } catch (Exception e) {
-                Log.w(TAG, "OBS connection test failed", e);
+                Log.w(TAG, "OBS WebSocket connection test failed", e);
                 promise.reject("E_OBS_CONNECTION_TEST", e.getMessage(), e);
+            } finally {
+                testSocket.close(1000, "Connection test complete");
             }
-        }, "OBS-Connection-Test");
+        }, "OBS-WebSocket-Connection-Test");
         testThread.start();
     }
 
-    private byte[] buildAudioFrame(int sequence, byte[] pcm) {
-        ByteBuffer frame = ByteBuffer.allocate(HEADER_SIZE + pcm.length)
+    private static byte[] buildAudioMessage(int sequence, byte[] pcm) {
+        ByteBuffer frame = ByteBuffer.allocate(SEQUENCE_SIZE + pcm.length)
             .order(ByteOrder.LITTLE_ENDIAN);
-        writeHeader(frame, AUDIO_FRAME, sequence, pcm.length, true);
+        frame.putInt(sequence);
         frame.put(pcm);
         return frame.array();
     }
 
-    private static byte[] buildControlFrame(int type, int sequence) {
-        ByteBuffer frame = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
-        writeHeader(frame, type, sequence, 0, false);
-        return frame.array();
+    private void sendAudioLevel(double level) {
+        WritableMap params = Arguments.createMap();
+        params.putDouble("level", level);
+        reactContext
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+            .emit("onAudioLevel", params);
     }
 
-    private static void writeHeader(
-        ByteBuffer buffer,
-        int type,
-        int sequence,
-        int payloadLength,
-        boolean audio
-    ) {
-        buffer.put(MAGIC);
-        buffer.put((byte) PROTOCOL_VERSION);
-        buffer.put((byte) type);
-        buffer.putShort((short) HEADER_SIZE);
-        buffer.putInt(sequence);
-        buffer.putInt(payloadLength);
-        if (audio) {
-            buffer.putInt(SAMPLE_RATE);
-            buffer.putShort((short) 1);
-            buffer.putShort((short) 16);
-        } else {
-            buffer.putInt(0);
-            buffer.putShort((short) 0);
-            buffer.putShort((short) 0);
-        }
-    }
-
-    private void sendRtt(int sequence, int frameType, double rttMs) {
+    private void sendRtt(int sequence, double rttMs) {
         WritableMap params = Arguments.createMap();
         params.putInt("sequence", sequence);
-        params.putInt("frameType", frameType);
         params.putDouble("rttMs", rttMs);
         reactContext
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)

@@ -55,10 +55,24 @@ static void test_mono_sample_is_copied_to_each_planar_channel()
             "maximum sample is preserved in output");
 }
 
+static void test_rms_level_reports_silence_and_signal()
+{
+    const int16_t silence[] = {0, 0, 0, 0};
+    const int16_t signal[] = {16384, -16384};
+
+    require(near(ojowaptm::s16_rms_level(silence, 4), 0.0f),
+            "silence has zero RMS level");
+    require(near(ojowaptm::s16_rms_level(signal, 2), 0.5f),
+            "RMS level reflects the received PCM amplitude");
+    require(ojowaptm::s16_rms_level(nullptr, 0) == 0.0f,
+            "empty PCM input has zero RMS level");
+}
+
 int main()
 {
     test_little_endian_signed_sample_conversion();
     test_mono_sample_is_copied_to_each_planar_channel();
+    test_rms_level_reports_silence_and_signal();
     std::cout << "Audio conversion tests passed\n";
     return 0;
 }

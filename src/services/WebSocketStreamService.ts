@@ -1,19 +1,15 @@
 /**
- * TCP client that streams protocol-v1 PCM frames to the OBS plugin.
- *
- * Audio frames are length-prefixed; ACKs are parsed as a TCP byte stream and
- * matched by sequence number to measure phone-local round-trip time.
+ * WebSocket client that streams binary PCM messages to the OBS plugin.
  */
 
-import TcpSocket from 'react-native-tcp-socket';
 import type { AudioConfig, ObsConnection, StreamErrorType } from '../types';
 import { Logger } from '../utils/Logger';
 import {
   AckTracker,
-  encodeAudioFrame,
+  AUDIO_WEBSOCKET_SUBPROTOCOL,
+  decodeAudioAckMessage,
+  encodeAudioMessage,
   monotonicNowMs,
-  ObsFrameParser,
-  ObsFrameType,
 } from './ObsProtocol';
 
 type StateChange = (state: {
@@ -31,28 +27,28 @@ export const MAX_RECONNECT_ATTEMPTS = 10;
 export const RECONNECT_DELAY_STEP_MS = 1000;
 export const MAX_RECONNECT_DELAY_MS = 10000;
 const CONNECT_TIMEOUT_MS = 5000;
+const MAX_BUFFERED_BYTES = 256 * 1024;
+const AUDIO_WEBSOCKET_PATH = '/audio';
 
 type ConnectionSession = {
   connection: ObsConnection;
   onStateChange: StateChange;
-  socket: any;
+  socket: WebSocket | null;
   connectTimer: ReturnType<typeof setTimeout> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   retryAttempts: number;
   intentionalDisconnect: boolean;
   connected: boolean;
   reconnecting: boolean;
-  writeBlocked: boolean;
   backpressureReported: boolean;
   nextSequence: number;
-  frameParser: ObsFrameParser;
   ackTracker: AckTracker;
   resolveInitialConnect: ((connected: boolean) => void) | null;
 };
 
 let activeSession: ConnectionSession | null = null;
 
-export class WiFiStreamService {
+export class WebSocketStreamService {
   static connect(connection: ObsConnection, onStateChange: StateChange): Promise<boolean> {
     this.disconnectActive(false);
     const session: ConnectionSession = {
@@ -65,10 +61,8 @@ export class WiFiStreamService {
       intentionalDisconnect: false,
       connected: false,
       reconnecting: false,
-      writeBlocked: false,
       backpressureReported: false,
       nextSequence: 0,
-      frameParser: new ObsFrameParser(),
       ackTracker: new AckTracker(monotonicNowMs),
       resolveInitialConnect: null,
     };
@@ -79,6 +73,85 @@ export class WiFiStreamService {
     });
   }
 
+  static testConnection(connection: ObsConnection): Promise<number> {
+    const testSequence = 0x7ffffffe;
+    return new Promise<number>((resolve, reject) => {
+      let socket: WebSocket | null = null;
+      let settled = false;
+      let sentAt = 0;
+      let timeout: ReturnType<typeof setTimeout> | null = null;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timeout !== null) clearTimeout(timeout);
+        if (socket && socket.readyState !== WebSocket.CLOSED) {
+          try {
+            socket.close(1000, 'Connection test complete');
+          } catch (closeError) {
+            Logger.warn('Failed to close test WebSocket:', closeError);
+          }
+        }
+        if (error) reject(error);
+        else resolve(monotonicNowMs() - sentAt);
+      };
+
+      try {
+        socket = new WebSocket(
+          this.webSocketUrl(connection),
+          AUDIO_WEBSOCKET_SUBPROTOCOL
+        );
+        socket.binaryType = 'arraybuffer';
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+
+      timeout = setTimeout(
+        () => finish(new Error(`Connection timed out after ${CONNECT_TIMEOUT_MS / 1000}s`)),
+        CONNECT_TIMEOUT_MS
+      );
+      socket.onopen = () => {
+        if (socket?.protocol !== AUDIO_WEBSOCKET_SUBPROTOCOL) {
+          finish(new Error('OBS did not select the required audio WebSocket subprotocol'));
+          return;
+        }
+        try {
+          sentAt = monotonicNowMs();
+          socket.send(encodeAudioMessage(testSequence, new Int16Array([0])));
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
+        }
+      };
+      socket.onmessage = (event: MessageEvent) => {
+        try {
+          if (!(event.data instanceof ArrayBuffer)) {
+            throw new Error('OBS acknowledgement must use a binary WebSocket message');
+          }
+          if (decodeAudioAckMessage(event.data) !== testSequence) {
+            throw new Error('OBS returned a mismatched audio acknowledgement');
+          }
+          finish();
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
+        }
+      };
+      socket.onerror = () => finish(new Error('WebSocket connection failed'));
+      socket.onclose = (event: CloseEvent) => {
+        if (!settled) {
+          finish(new Error(event.reason || 'OBS closed the test WebSocket'));
+        }
+      };
+    });
+  }
+
+  private static webSocketUrl(connection: ObsConnection): string {
+    const host = connection.host.includes(':') &&
+      !(connection.host.startsWith('[') && connection.host.endsWith(']'))
+      ? `[${connection.host}]`
+      : connection.host;
+    return `ws://${host}:${connection.port}${AUDIO_WEBSOCKET_PATH}`;
+  }
+
   private static isCurrent(session: ConnectionSession): boolean {
     return activeSession === session && !session.intentionalDisconnect;
   }
@@ -87,28 +160,25 @@ export class WiFiStreamService {
     if (!this.isCurrent(session)) return;
 
     session.connected = false;
-    session.writeBlocked = false;
     session.backpressureReported = false;
     session.ackTracker.clear();
-    session.frameParser = new ObsFrameParser();
 
-    let currentSocket: any;
+    let currentSocket: WebSocket;
     try {
-      currentSocket = TcpSocket.createConnection({
-        port: session.connection.port,
-        host: session.connection.host,
-        tls: false,
-      });
-      session.socket = currentSocket;
-      currentSocket.setNoDelay(true);
+      currentSocket = new WebSocket(
+        this.webSocketUrl(session.connection),
+        AUDIO_WEBSOCKET_SUBPROTOCOL
+      );
+      currentSocket.binaryType = 'arraybuffer';
     } catch (error) {
       this.failAttempt(
         session,
-        currentSocket,
+        null,
         error instanceof Error ? error.message : String(error)
       );
       return;
     }
+    session.socket = currentSocket;
 
     session.connectTimer = setTimeout(() => {
       if (!this.isCurrentSocket(session, currentSocket)) return;
@@ -119,12 +189,19 @@ export class WiFiStreamService {
       );
     }, CONNECT_TIMEOUT_MS);
 
-    currentSocket.on('connect', () => {
+    currentSocket.onopen = () => {
       if (!this.isCurrentSocket(session, currentSocket)) return;
+      if (currentSocket.protocol !== AUDIO_WEBSOCKET_SUBPROTOCOL) {
+        this.failAttempt(
+          session,
+          currentSocket,
+          'OBS did not select the required audio WebSocket subprotocol'
+        );
+        return;
+      }
       this.clearConnectTimer(session);
       session.connected = true;
       session.reconnecting = false;
-      session.writeBlocked = false;
       session.backpressureReported = false;
       session.onStateChange({
         connected: true,
@@ -136,34 +213,26 @@ export class WiFiStreamService {
       });
       this.resolveInitialConnect(session, true);
       Logger.info(
-        'Connected to OBS at',
+        'Connected to OBS WebSocket at',
         session.connection.host + ':' + session.connection.port
       );
-    });
+    };
 
-    currentSocket.on('data', (data: Uint8Array | string) => {
+    currentSocket.onmessage = (event: MessageEvent) => {
       if (!this.isCurrentSocket(session, currentSocket)) return;
       try {
-        if (typeof data === 'string') {
-          throw new Error('OBS response must use binary TCP data');
+        if (!(event.data instanceof ArrayBuffer)) {
+          throw new Error('OBS acknowledgement must use a binary WebSocket message');
         }
-        const chunk = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        session.frameParser.append(chunk);
-        let frame = session.frameParser.next();
-        while (frame) {
-          if (frame.type !== ObsFrameType.Ack && frame.type !== ObsFrameType.Pong) {
-            throw new Error(`Unexpected OBS response frame type: ${frame.type}`);
-          }
-          const rtt = session.ackTracker.acknowledge(frame.sequence);
-          if (rtt !== null) {
-            session.onStateChange({
-              connected: true,
-              error: null,
-              errorType: null,
-              lastRttMs: rtt,
-            });
-          }
-          frame = session.frameParser.next();
+        const sequence = decodeAudioAckMessage(event.data);
+        const rtt = session.ackTracker.acknowledge(sequence);
+        if (rtt !== null) {
+          session.onStateChange({
+            connected: true,
+            error: null,
+            errorType: null,
+            lastRttMs: rtt,
+          });
         }
       } catch (error) {
         this.failAttempt(
@@ -172,27 +241,27 @@ export class WiFiStreamService {
           error instanceof Error ? error.message : String(error)
         );
       }
-    });
+    };
 
-    currentSocket.on('error', (error: Error) => {
+    currentSocket.onerror = () => {
       if (!this.isCurrentSocket(session, currentSocket)) return;
-      this.failAttempt(session, currentSocket, error?.message || 'Socket error');
-    });
+      this.failAttempt(session, currentSocket, 'WebSocket connection error');
+    };
 
-    currentSocket.on('close', (hadError: boolean) => {
+    currentSocket.onclose = (event: CloseEvent) => {
       if (!this.isCurrentSocket(session, currentSocket)) return;
       this.failAttempt(
         session,
         currentSocket,
-        hadError ? 'Connection lost' : 'OBS closed the connection',
+        event.reason || 'OBS closed the WebSocket connection',
         false
       );
-    });
+    };
   }
 
   private static isCurrentSocket(
     session: ConnectionSession,
-    currentSocket: any
+    currentSocket: WebSocket
   ): boolean {
     return this.isCurrent(session) && session.socket === currentSocket;
   }
@@ -214,7 +283,7 @@ export class WiFiStreamService {
 
   private static failAttempt(
     session: ConnectionSession,
-    failedSocket: any,
+    failedSocket: WebSocket | null,
     message: string,
     destroySocket = true
   ): void {
@@ -224,11 +293,15 @@ export class WiFiStreamService {
     this.clearConnectTimer(session);
     session.socket = null;
     session.connected = false;
-    session.writeBlocked = false;
     session.backpressureReported = false;
     session.ackTracker.clear();
-    session.frameParser = new ObsFrameParser();
-    if (failedSocket && destroySocket) failedSocket.destroy();
+    if (failedSocket && destroySocket) {
+      try {
+        failedSocket.close(1000, 'Reconnecting');
+      } catch (error) {
+        Logger.warn('Failed to close OBS WebSocket:', error);
+      }
+    }
 
     if (session.retryAttempts >= MAX_RECONNECT_ATTEMPTS) {
       session.reconnecting = false;
@@ -271,8 +344,11 @@ export class WiFiStreamService {
 
   static sendPcm(config: AudioConfig, pcm: Int16Array): boolean {
     const session = activeSession;
-    if (!session?.socket || !session.connected) return false;
-    if (session.writeBlocked) {
+    const socket = session?.socket;
+    if (!socket || !session.connected || socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (socket.bufferedAmount >= MAX_BUFFERED_BYTES) {
       if (!session.backpressureReported) {
         session.backpressureReported = true;
         session.onStateChange({
@@ -283,6 +359,14 @@ export class WiFiStreamService {
       }
       return false;
     }
+    if (session.backpressureReported) {
+      session.backpressureReported = false;
+      session.onStateChange({
+        connected: true,
+        error: null,
+        errorType: null,
+      });
+    }
     if (pcm.length === 0) return false;
     if (
       config.sampleRate !== 48000 ||
@@ -292,7 +376,7 @@ export class WiFiStreamService {
     ) {
       session.onStateChange({
         connected: false,
-        error: 'Protocol v1 requires 48 kHz mono s16le audio',
+        error: 'The WebSocket audio protocol requires 48 kHz mono s16le audio',
         errorType: 'config',
       });
       return false;
@@ -300,52 +384,23 @@ export class WiFiStreamService {
     if (pcm.byteLength > 8192) {
       session.onStateChange({
         connected: true,
-        error: 'PCM frame exceeds the protocol v1 payload limit',
+        error: 'PCM message exceeds the WebSocket audio protocol limit',
         errorType: 'config',
       });
       return false;
     }
 
-    const currentSocket = session.socket;
     const sequence = session.nextSequence;
     session.nextSequence = (session.nextSequence + 1) >>> 0;
     try {
-      const frame = encodeAudioFrame(sequence, pcm);
+      const message = encodeAudioMessage(sequence, pcm);
       session.ackTracker.begin(sequence);
-      let accepted = false;
-      let writeCompleted = false;
-      accepted = currentSocket.write(frame, undefined, (error?: Error) => {
-        writeCompleted = true;
-        if (error) {
-          this.failAttempt(session, currentSocket, error.message);
-        } else if (!accepted && this.isCurrentSocket(session, currentSocket)) {
-          session.writeBlocked = false;
-          if (session.backpressureReported) {
-            session.backpressureReported = false;
-            session.onStateChange({
-              connected: true,
-              error: null,
-              errorType: null,
-            });
-          }
-        }
-      });
-      if (!accepted && !writeCompleted) {
-        session.writeBlocked = true;
-        if (!session.backpressureReported) {
-          session.backpressureReported = true;
-          session.onStateChange({
-            connected: true,
-            error: 'Network send buffer is full; dropping new audio frames',
-            errorType: 'network',
-          });
-        }
-      }
+      socket.send(message);
       return true;
     } catch (error) {
       this.failAttempt(
         session,
-        currentSocket,
+        socket,
         error instanceof Error ? error.message : String(error)
       );
       return false;
@@ -376,7 +431,13 @@ export class WiFiStreamService {
 
     const currentSocket = session.socket;
     session.socket = null;
-    if (currentSocket) currentSocket.destroy();
+    if (currentSocket) {
+      try {
+        currentSocket.close(1000, 'Stream stopped');
+      } catch (error) {
+        Logger.warn('Failed to close OBS WebSocket:', error);
+      }
+    }
 
     if (notify) {
       session.onStateChange({

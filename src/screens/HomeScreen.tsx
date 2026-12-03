@@ -24,8 +24,8 @@ import { AudioCaptureService } from '../services/AudioCaptureService';
 import { monotonicNowMs } from '../services/ObsProtocol';
 import {
   MAX_RECONNECT_ATTEMPTS,
-  WiFiStreamService,
-} from '../services/WiFiStreamService';
+  WebSocketStreamService,
+} from '../services/WebSocketStreamService';
 import { UltraLowLatencyStreamService } from '../services/UltraLowLatencyStreamService';
 import StreamingScreen from './StreamingScreen';
 import { Logger } from '../utils/Logger';
@@ -59,6 +59,7 @@ type TransportState = {
   errorType?: StreamErrorType | null;
   nativeError?: string | null;
   lastRttMs?: number | null;
+  level?: number;
   reconnecting?: boolean;
   retryAttempt?: number | null;
   retryLimit?: number;
@@ -233,7 +234,7 @@ export default function HomeScreen() {
         cleanupErrors.push(error instanceof Error ? error.message : String(error));
       }
       try {
-        WiFiStreamService.disconnect();
+        WebSocketStreamService.disconnect();
       } catch (error) {
         cleanupErrors.push(error instanceof Error ? error.message : String(error));
       }
@@ -306,7 +307,7 @@ export default function HomeScreen() {
     if (state.isReconnecting) return styles.statusConnecting;
     if (state.isConnected) return styles.statusConnected;
     if (state.isConnecting) return styles.statusConnecting;
-    if (WiFiStreamService.getIsReconnecting()) return styles.statusConnecting;
+    if (WebSocketStreamService.getIsReconnecting()) return styles.statusConnecting;
     return styles.statusIdle;
   };
 
@@ -317,7 +318,7 @@ export default function HomeScreen() {
     }
     if (state.isConnected) return 'CONNECTED';
     if (state.isConnecting) return 'CONNECTING…';
-    if (WiFiStreamService.getIsReconnecting()) return 'RECONNECTING…';
+    if (WebSocketStreamService.getIsReconnecting()) return 'RECONNECTING…';
     return 'DISCONNECTED';
   };
 
@@ -359,6 +360,7 @@ export default function HomeScreen() {
       errorType,
       nativeError,
       lastRttMs,
+      level,
       reconnecting,
       retryAttempt,
       retryLimit,
@@ -399,6 +401,9 @@ export default function HomeScreen() {
         errorType: errorType ?? null,
         nativeError: nativeError ?? null,
         lastConnectedIP: connection.host,
+        level: typeof level === 'number' && Number.isFinite(level)
+          ? (prev.isMuted ? 0 : Math.min(1, Math.max(0, level)))
+          : prev.level,
       }));
       if (typeof lastRttMs === 'number' && Number.isFinite(lastRttMs)) {
         updateMetrics(lastRttMs, operation);
@@ -471,7 +476,7 @@ export default function HomeScreen() {
         if (!mountedRef.current || operationRef.current !== operation) return;
         if (!connected) throw new Error('Failed to start ultra-low latency mode.');
       } else {
-        const connected = await WiFiStreamService.connect(connection, onTransportState);
+        const connected = await WebSocketStreamService.connect(connection, onTransportState);
         if (!mountedRef.current || operationRef.current !== operation) return;
         if (!connected) throw new Error('Failed to connect to OBS. Check IP and port.');
 
@@ -480,7 +485,7 @@ export default function HomeScreen() {
           (pcm) => {
             if (!mountedRef.current || operationRef.current !== operation) return;
             if (isMutedRef.current) pcm.fill(0);
-            if (WiFiStreamService.isConnected()) WiFiStreamService.sendPcm(config, pcm);
+            if (WebSocketStreamService.isConnected()) WebSocketStreamService.sendPcm(config, pcm);
           },
           (level) => {
             if (!mountedRef.current || operationRef.current !== operation) return;
@@ -559,12 +564,12 @@ export default function HomeScreen() {
     } else if (result.foundCount === 0 && result.malformedCount > 0) {
       Alert.alert(
         'Invalid OBS Discovery Response',
-        'A response was received but its format or TCP port was invalid. Update or reconfigure the ojowaPTM OBS plugin.'
+        'A response was received but its format or WebSocket port was invalid. Update or reconfigure the ojowaPTM OBS plugin.'
       );
     } else if (result.foundCount === 0) {
       Alert.alert(
         'No OBS Server Found',
-        'No listener responded. Add the ojowaPTM source in OBS, confirm both devices are on the same network, and allow UDP discovery and the configured TCP port through the firewall.'
+        'No listener responded. Add the ojowaPTM source in OBS, confirm both devices are on the same network, and allow UDP discovery and the configured WebSocket port through the firewall.'
       );
     }
   }, []);
@@ -614,7 +619,7 @@ export default function HomeScreen() {
     setIsTestingConnection(true);
     setState((prev) => ({ ...prev, isConnecting: true }));
     try {
-      const rttMs = await UltraLowLatencyStreamService.testConnection(connection);
+      const rttMs = await WebSocketStreamService.testConnection(connection);
       Alert.alert('Connection Test', `OBS responded in ${rttMs.toFixed(1)} ms round-trip time.`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
