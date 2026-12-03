@@ -229,7 +229,7 @@ describe('WebSocketStreamService retry lifecycle', () => {
     expect(sockets).toHaveLength(2);
   });
 
-  it('tests reachability with the WebSocket handshake', async () => {
+  it('tests reachability by awaiting an audio acknowledgement', async () => {
     const test = WebSocketStreamService.testConnection(connection);
     sockets[0].triggerOpen();
     expect(sockets[0].sent).toHaveLength(1);

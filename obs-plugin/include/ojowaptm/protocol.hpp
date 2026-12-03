@@ -37,6 +37,29 @@ inline void write_u32_le(uint8_t *bytes, uint32_t value)
     bytes[3] = static_cast<uint8_t>((value >> 24) & 0xFF);
 }
 
+inline bool offers_audio_websocket_subprotocol(const std::string &header)
+{
+    std::size_t start = 0;
+    while (start < header.size()) {
+        const std::size_t end = header.find(',', start);
+        std::size_t token_start = start;
+        std::size_t token_end = end == std::string::npos ? header.size() : end;
+        while (token_start < token_end &&
+               (header[token_start] == ' ' || header[token_start] == '\t'))
+            ++token_start;
+        while (token_end > token_start &&
+               (header[token_end - 1] == ' ' || header[token_end - 1] == '\t'))
+            --token_end;
+        if (header.compare(token_start, token_end - token_start,
+                           kWebSocketSubprotocol) == 0)
+            return true;
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+    }
+    return false;
+}
+
 inline bool decode_audio_message(const uint8_t *bytes, std::size_t size,
                                  AudioMessageView &message,
                                  std::string &error)

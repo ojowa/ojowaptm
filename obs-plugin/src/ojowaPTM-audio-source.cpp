@@ -667,9 +667,8 @@ static void ojowaptm_audio_update(void *data, obs_data_t *settings) {
 static obs_properties_t *ojowaptm_audio_properties(void *data) {
     UNUSED_PARAMETER(data);
     obs_properties_t *props = obs_properties_create();
-    
+
     // OBS PC IP address display (read-only)
-    std::string local_ip = get_local_ip();
     obs_properties_add_text(props, "obs_pc_ip", "OBS PC IP Address", OBS_TEXT_INFO);
     
     obs_properties_add_text(props, "listener_status", "Listener Status", OBS_TEXT_INFO);

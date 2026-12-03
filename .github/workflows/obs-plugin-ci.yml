@@ -66,6 +66,12 @@ jobs:
             -Uri "https://github.com/obsproject/obs-deps/releases/download/$depsVersion/windows-deps-$depsVersion-x64.zip" `
             -OutFile $depsArchive
           Expand-Archive -Path $depsArchive -DestinationPath $depsPath
+          if (-not (Test-Path (Join-Path $depsPath 'include\websocketpp\server.hpp'))) {
+            throw 'WebSocket++ headers are missing from the OBS dependency package.'
+          }
+          if (-not (Test-Path (Join-Path $depsPath 'include\asio.hpp'))) {
+            throw 'Standalone Asio headers are missing from the OBS dependency package.'
+          }
           Add-Content -Path $env:GITHUB_ENV -Value "OBS_DepsPath64=$depsPath"
 
       - name: Resolve Direct3D compiler library
@@ -282,12 +288,12 @@ jobs:
           $certPath = "$env:RUNNER_TEMP/ojowaptm-signing-cert.pfx"
           [System.IO.File]::WriteAllBytes($certPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT))
           $dllPath = Get-ChildItem -Path "obs-plugin/build" -Filter "ojowaPTM-obs.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($dllPath) {
-            & signtool sign /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /t http://timestamp.digicert.com /v $dllPath.FullName
-            Write-Host "Windows OBS plugin signed successfully"
-          } else {
-            Write-Host "No DLL found to sign"
-          }
+          if (-not $dllPath) { throw 'No OBS plugin DLL found to sign.' }
+          & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /v $dllPath.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing of the OBS plugin DLL failed.' }
+          & signtool verify /pa /all /v $dllPath.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Authenticode verification of the OBS plugin DLL failed.' }
+          Write-Host "Windows OBS plugin signed and verified with SHA-256"
 
       - name: Install WiX Toolset (dotnet global tool)
         shell: pwsh
@@ -327,6 +333,25 @@ jobs:
           Write-Host "MSI built: $msiPath"
           echo "msi-path=$msiPath" >> $env:GITHUB_OUTPUT
           echo "msi-name=${env:MSI_OUTPUT_NAME}" >> $env:GITHUB_OUTPUT
+
+      - name: Code sign Windows OBS Plugin MSI (Authenticode)
+        if: env.WINDOWS_SIGNING_CERT != ''
+        env:
+          WINDOWS_SIGNING_CERT: ${{ secrets.WINDOWS_SIGNING_CERT }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $msiPath = Join-Path $env:GITHUB_WORKSPACE "obs-plugin/build/${env:MSI_OUTPUT_NAME}"
+          if (-not (Test-Path $msiPath)) { throw 'MSI was not produced for signing.' }
+          $certPath = Join-Path $env:RUNNER_TEMP 'ojowaptm-signing-cert.pfx'
+          if (-not (Test-Path $certPath)) {
+            [System.IO.File]::WriteAllBytes($certPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT))
+          }
+          & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /v $msiPath
+          if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing of the OBS plugin MSI failed.' }
+          & signtool verify /pa /all /v $msiPath
+          if ($LASTEXITCODE -ne 0) { throw 'Authenticode verification of the OBS plugin MSI failed.' }
+          Write-Host "Windows OBS plugin MSI signed and verified with SHA-256"
 
       - name: Upload OjowaPTM OBS Plugin MSI
         uses: actions/upload-artifact@v4

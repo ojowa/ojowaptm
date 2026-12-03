@@ -39,6 +39,17 @@ static void test_audio_ack_wire_bytes()
         require(ack[i] == expected[i], "ACK echoes sequence in little-endian");
 }
 
+static void test_subprotocol_negotiation()
+{
+    require(offers_audio_websocket_subprotocol(
+                "other-protocol, \tojowaptm-audio-v1 "),
+            "subprotocol is found in a comma-separated offer");
+    require(!offers_audio_websocket_subprotocol("ojowaptm-audio-v10"),
+            "a different protocol version is rejected");
+    require(!offers_audio_websocket_subprotocol("other-protocol"),
+            "an unsupported subprotocol is rejected");
+}
+
 static void test_rejects_invalid_audio_messages()
 {
     AudioMessageView decoded{};
@@ -64,6 +75,7 @@ int main()
             "subprotocol version is stable");
     test_audio_message_wire_bytes();
     test_audio_ack_wire_bytes();
+    test_subprotocol_negotiation();
     test_rejects_invalid_audio_messages();
     std::cout << "WebSocket protocol tests passed\n";
     return 0;

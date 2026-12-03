@@ -7,7 +7,6 @@
  *
  * Updates:
  *   - package.json            -> version
- *   - app.json                -> expo.version
  *   - android/app/build.gradle -> versionName + versionCode (auto-incremented)
  *
  * Then commit and tag:
@@ -52,13 +51,6 @@ else next = `${maj}.${min}.${pat + 1}`;
 // --- package.json ---
 pkg.version = next;
 writeJson('package.json', pkg);
-
-// --- app.json (expo.version) ---
-const app = readJson('app.json');
-if (app.expo) {
-  app.expo.version = next;
-  writeJson('app.json', app);
-}
 
 // --- android/app/build.gradle ---
 const gradlePath = path.join(root, 'android', 'app', 'build.gradle');

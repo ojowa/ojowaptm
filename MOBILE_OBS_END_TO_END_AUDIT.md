@@ -1,7 +1,7 @@
 # Mobile-to-OBS End-to-End Audit
 
 **Date:** 2026-12-02
-**Scope:** Android mobile audio capture, connection and discovery, TCP transport, OBS plugin ingestion and rendering, mobile UI state, and latency reporting.
+**Scope:** Android mobile audio capture, connection and discovery, transport, OBS plugin ingestion and rendering, mobile UI state, and latency reporting.
 **Type:** Code audit and phased remediation record. Findings describe the original code; implementation status is tracked below.
 
 ## Executive summary
@@ -22,6 +22,24 @@ The OBS plugin accepts the connection, interprets a custom header, queues receiv
 - The documented first-time setup order can attempt a connection before the OBS source has started its listener.
 
 These are code-inspection findings. No physical-device or live OBS network test was performed.
+
+## Current transport status
+
+The TCP-specific findings and phase notes below document the audited baseline;
+they are historical and are superseded for the current transport by the
+WebSocket migration. Both Android senders now use `ws://<OBS-host>:4455/audio`
+with subprotocol `ojowaptm-audio-v1`; binary message boundaries carry a
+little-endian sequence number and mono s16le PCM, and the plugin returns
+four-byte binary ACKs. UDP discovery remains on port 8766. The plugin's
+WebSocket endpoint is separated into `obs-plugin/src/audio_websocket_server.*`,
+and its source properties expose WebSocket port/status and bind failures.
+
+The current protocol, deployment caveats, and plugin structure are documented
+in [AUDIO_PIPELINE.md](./docs/AUDIO_PIPELINE.md),
+[OBS_PLUGIN_ARCHITECTURE.md](./obs-plugin/docs/OBS_PLUGIN_ARCHITECTURE.md), and
+the [README protocol section](./README.md#websocket-protocol). This migration
+was build- and unit-validated; live Android/OBS network behavior still needs
+device-level testing.
 
 ## Phase 1 implementation status
 

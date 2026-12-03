@@ -254,7 +254,7 @@ jobs:
             Google Play publishing uses `ojowaptm-release.aab`.
 
             ### Protocol
-            Streams 48kHz s16le mono PCM over TCP port 8765 to the ojowaPTM OBS plugin.
+            Streams mono s16le PCM over WebSocket port 4455 using the `ojowaptm-audio-v1` subprotocol. UDP discovery remains on port 8766.
           files: dist/*
           draft: false
           prerelease: false

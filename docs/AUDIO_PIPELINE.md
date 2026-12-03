@@ -1,92 +1,93 @@
 # ojowaPTM Audio Pipeline
 
-This is the current mobile-to-OBS audio path. The OBS-specific architecture
-audit and follow-up recommendations are in
+The OBS transport architecture is described in
 [OBS_PLUGIN_ARCHITECTURE.md](../obs-plugin/docs/OBS_PLUGIN_ARCHITECTURE.md).
 
 ## Data Flow
 
 ```text
 Android microphone
-  → native AudioRecord capture
-  → mobile PCM framing and TCP client
-  → OBS TCP listener and protocol-v1 frame parser
+  → AudioRecord capture
+  → binary WebSocket messages
+  → OBS WebSocket server at /audio
   → bounded PCM jitter buffer
   → OBS audio render callback
 ```
 
-The standard mobile capture path passes PCM through the React Native native
-event bridge. Ultra-low-latency mode captures and sends PCM natively. Both paths
-send the same protocol-v1 audio frames to the plugin.
+The standard React Native path sends through the global WebSocket API. The
+ultra-low-latency path captures and sends natively with OkHttp. Both negotiate
+the same `ojowaptm-audio-v1` subprotocol and use `ws://<OBS-host>:4455/audio`
+by default. UDP discovery remains on port 8766 and advertises the active
+WebSocket port.
 
-## Protocol v1
+## WebSocket Audio Contract
 
-Each TCP frame starts with a 24-byte little-endian header:
+Every client audio message is a WebSocket **binary** message. Message boundaries
+are significant; no stream parser or length prefix is used.
 
 | Offset | Size | Field |
-|---|---:|---|
-| 0 | 4 | `OPTM` magic |
-| 4 | 1 | Protocol version (`1`) |
-| 5 | 1 | Frame type: audio, ping, ACK, or pong |
-| 6 | 2 | Header size (`24`) |
-| 8 | 4 | Sequence number |
-| 12 | 4 | Payload size |
-| 16 | 4 | Sample rate (`48000` for audio) |
-| 20 | 2 | Channels (`1` for audio) |
-| 22 | 2 | Bit depth (`16` for audio) |
+|---:|---:|---|
+| 0 | 4 bytes | Unsigned sequence number, little-endian |
+| 4 | 1–8192 bytes | Mono signed 16-bit little-endian PCM |
 
-Audio payloads are mono signed 16-bit little-endian PCM. Control frames have no
-payload or audio-format fields. The plugin validates the magic, version,
-header-size, frame type, payload limit, and audio format before accepting a
-frame. Accepted audio sequence numbers are acknowledged; the phone measures
-round-trip time using the matching ACK.
+PCM is captured at 48 kHz. Payloads must be non-empty, even-sized, and no
+larger than 8192 bytes. The plugin ACKs accepted audio with a binary WebSocket
+message containing only the matching 4-byte little-endian sequence number.
+ACKs confirm validation and queueing, not that OBS has rendered the samples.
+The phone calculates RTT from its own monotonic clock and the matching ACK.
+WebSocket ping/pong is reserved for transport keepalive.
 
-The protocol-v1 header does not carry the old wall-clock timestamp. Do not use
-the historical 18-byte format or timestamp-latency calculations.
+The connection-test action negotiates the same endpoint and subprotocol, sends
+a silent audio test message, and waits for its sequence ACK without starting
+microphone capture. WebSocket connections are unencrypted; only use trusted
+local networks. Deploy compatible app and plugin versions together.
 
 ## Plugin Audio Buffer
 
 `obs-plugin/include/ojowaptm/jitter_buffer.hpp` contains the bounded
-`PcmJitterBuffer` used between network receive and OBS rendering:
+`PcmJitterBuffer` between network receive and OBS rendering:
 
 - Maximum buffered duration: 250 ms at 48 kHz.
 - Overflow behavior: drop oldest queued frames until the new frame fits.
-- Partial reads are supported across frame boundaries.
+- Partial reads are supported across message boundaries.
 - Mono samples are copied to each requested output channel.
 - Missing samples are zero-filled, so a temporary underrun produces silence.
 - Queue depth, oldest-frame age, and dropped-frame count are exposed in source
   properties.
 
-The OBS render callback only consumes already-decoded samples. The existing
-plugin currently requires OBS output at 48 kHz and reports unsupported output
-formats rather than resampling.
+The OBS render callback only consumes already-decoded samples. The plugin
+currently requires OBS output at 48 kHz and reports unsupported output formats
+rather than resampling.
 
 ## Discovery and Ports
 
-- TCP audio listener: configured in OBS; defaults to `8765`.
+- WebSocket audio listener: configured in OBS; defaults to `4455`.
+- WebSocket endpoint: `/audio`.
+- WebSocket subprotocol: `ojowaptm-audio-v1`.
 - UDP discovery listener: `8766`.
-- Current discovery response: `OPTM_DISC_RESP|<tcp-port>|OBS Studio`.
-- The server services a single TCP client at a time.
+- Discovery response: `OPTM_DISC_RESP|<active-websocket-port>|OBS Studio`.
+- The server accepts one audio client at a time.
+
+Port 4455 is also commonly used by OBS's built-in WebSocket server. If the
+plugin reports a bind error, choose another port in the plugin source
+properties; the app can use the advertised or manually configured port.
 
 ## Source Locations
 
 | Path | Responsibility |
 |---|---|
 | `src/services/AudioCaptureService.ts` | Standard mobile audio bridge and PCM conversion |
-| `src/services/WiFiStreamService.ts` | Mobile TCP protocol client |
-| `src/services/UltraLowLatencyStreamService.ts` | Mobile native capture path |
-| `obs-plugin/include/ojowaptm/protocol.hpp` | Protocol-v1 framing and validation |
-| `obs-plugin/include/ojowaptm/audio_conversion.hpp` | PCM sample conversion helpers |
-| `obs-plugin/include/ojowaptm/jitter_buffer.hpp` | Bounded synchronized audio buffer |
-| `obs-plugin/src/ojowaPTM-audio-source.cpp` | OBS source, TCP listener, UDP discovery, render integration |
+| `src/services/WebSocketStreamService.ts` | Standard WebSocket client, reconnects, backpressure, ACK RTT |
+| `src/services/UltraLowLatencyStreamService.ts` | Mobile native capture lifecycle and audio-level events |
+| `android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java` | Native AudioRecord and OkHttp WebSocket transport |
+| `src/services/ObsProtocol.ts` | Shared TypeScript message encoding and ACK tracking |
+| `obs-plugin/include/ojowaptm/protocol.hpp` | C++ message validation and ACK encoding |
+| `obs-plugin/src/audio_websocket_server.cpp` | Plugin WebSocket endpoint and client lifecycle |
+| `obs-plugin/src/ojowaPTM-audio-source.cpp` | OBS source, UDP discovery, jitter-buffer ingestion, rendering |
 
 ## Build and Tests
 
-The plugin build still requires OBS headers and a matching OBS library. Set
-`OBS_INCLUDE_DIR`, `OBS_CONFIG_INCLUDE_DIR`, `OBS_W32_PTHREADS_INCLUDE_DIR`, and
-`OBS_LIBRARY` when using a non-default SDK layout. CTest includes protocol,
-sample-conversion, and jitter-buffer tests.
-
-The transport is unencrypted. Use only on trusted local networks. For the
-architecture audit and the remaining reliability/security work, see
-[OBS_PLUGIN_ARCHITECTURE.md](../obs-plugin/docs/OBS_PLUGIN_ARCHITECTURE.md).
+The plugin build requires OBS headers and a matching OBS library, plus
+WebSocket++ and standalone Asio headers from the OBS dependency package. CTest
+covers protocol encoding/validation, sample conversion, and jitter-buffer
+behavior.

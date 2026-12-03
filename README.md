@@ -5,19 +5,20 @@ Turn your Android phone into a wireless microphone for OBS over WiFi.
 ## Architecture
 
 ```
-Phone (Android, React Native)  ◄──TCP WiFi──►  PC (OBS + ojowaPTM plugin)
-  • AudioRecord (48kHz s16le mono)              • Framed TCP receiver
-  • Versioned PCM frames and ACKs                • OBS audio_render source
+Phone (Android, React Native)  ◄──WebSocket WiFi──►  PC (OBS + ojowaPTM plugin)
+  • AudioRecord (48kHz s16le mono)                  • Binary PCM receiver
+  • Versioned messages and ACKs                       • OBS audio_render source
 ```
 
 ## Mobile App (Android)
 
-Built with React Native (Expo) + a native `AudioMicModule` using Android `AudioRecord` for real-time PCM capture.
+Built as a bare React Native app with a native `AudioMicModule` using Android
+`AudioRecord` for real-time PCM capture.
 
 ### Prerequisites
 - Node.js + npm
 - Android Studio with Android SDK
-- Expo CLI (`npx expo`)
+- React Native CLI (provided by the project dependencies)
 
 ### Install
 ```bash
@@ -27,28 +28,30 @@ npm install
 
 ### Run on Android
 ```bash
-npx expo run:android
+npm run android
 ```
 
-Or start the dev server:
+Or start Metro:
 ```bash
-npx expo start
+npm start
 ```
 
 ### Usage
 1. Connect your phone and PC to the same WiFi network.
 2. Find your phone's IP address shown on the app screen.
 3. In OBS, add the **ojowaPTM Microphone** audio source. The plugin starts its
-   TCP and discovery listeners when this source instance is created.
+   WebSocket and UDP discovery listeners when this source instance is created.
 4. In the app, scan for OBS or enter the **OBS PC IP address** and active port
-   shown in the OBS source properties (default `8765`).
+   shown in the OBS source properties (default `4455`).
 5. Tap **START STREAMING**.
 6. Your phone's mic audio now appears in OBS.
 
-The source's **Listen Port** setting is applied while the source is running.
-The plugin reports port `0` during a rebind or bind failure and discovery only
-advertises the TCP port after it has successfully bound. Discovery uses UDP
-port `8766`; allow it and the configured TCP port through the PC firewall.
+The source's **WebSocket Listen Port** setting is applied while the source is
+running. The plugin reports port `0` during a rebind or bind failure and
+discovery only advertises the WebSocket port after it has successfully bound.
+Discovery uses UDP port `8766`; allow it and the configured WebSocket port
+through the PC firewall. Port `4455` is also commonly used by OBS's built-in
+WebSocket server, so choose a different plugin port if it cannot bind.
 Standard-mode automatic reconnect uses up to 10 retries with a 1–10 second
 increasing delay. Tap **CANCEL CONNECTION** while connecting or **STOP
 STREAMING** while live to cancel retries and release the stream. The app locks
@@ -58,16 +61,20 @@ rebinding its listener.
 
 ## Security Note
 
-All audio is transported over plain TCP (no TLS/encryption) on your local WiFi network. Anyone on the same WiFi can send audio to OBS. Only use on trusted networks.
+Audio is transported over unencrypted `ws://` on your local WiFi network.
+Anyone on the same network who can reach the plugin listener may send audio to
+OBS. Only use on trusted networks.
 
 ## OBS Plugin (C++)
 
-The plugin source instance listens for versioned TCP frames, validates and
-queues complete PCM audio frames, converts mono s16le samples to OBS float
-planar output, and replies to audio frames and connection-test pings.
+The plugin source instance hosts the versioned WebSocket endpoint, validates
+binary PCM messages, queues audio, converts mono s16le samples to OBS float
+planar output, and acknowledges accepted audio messages.
 
 ### Build
-Requires OBS Studio headers (obs-module.h, obs.h, etc.).
+Requires OBS Studio headers/library plus WebSocket++ and standalone Asio
+headers. Set `OBS_DEPS_DIR` if those transport headers are not under the OBS
+source tree's `.deps` directory.
 
 ```bash
 cd C:\Users\aojow\Project\ojowaPTM\obs-plugin
@@ -95,7 +102,12 @@ The Android CI job also runs `:app:compileDebugJavaWithJavac` and builds one
 universal debug APK (`ojowaptm-debug.apk`). Signed release builds produce one
 universal installable APK (`ojowaptm-release.apk`) and one Android App Bundle
 (`app-release.aab`). Play Store delivery from the AAB remains device-optimized.
-The Windows OBS workflow builds the plugin and runs its CTest suites.
+The Windows OBS workflow builds the plugin and runs its CTest suites. When
+`WINDOWS_SIGNING_CERT` (base64-encoded PFX) and
+`WINDOWS_SIGNING_CERT_PASSWORD` are configured as repository secrets, it signs
+and verifies both the plugin DLL and MSI with SHA-256 Authenticode signatures
+and RFC 3161 timestamps. Without those secrets, the release artifacts are
+unsigned; OBS itself does not require plugin signatures.
 
 Debug builds do not need release signing credentials. For a local signed
 release, copy `android\key.properties.example` to `android\key.properties`,
@@ -116,45 +128,31 @@ be installed; uninstalling may remove local app data. Do not reuse the exposed
 key. Configure the new CI secrets from the replacement keystore before
 publishing a tag release.
 
-### Protocol
-Protocol v1 uses a 24-byte little-endian header followed by exactly the
-declared payload length. TCP read/write boundaries are not frame boundaries.
+### WebSocket Protocol
+Audio uses the `ojowaptm-audio-v1` WebSocket subprotocol at
+`ws://<OBS-host>:4455/audio` by default. Each audio packet is one binary
+WebSocket message; message boundaries delimit packets.
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 4 | Magic `OPTM` |
-| 4 | 1 | Protocol version (`1`) |
-| 5 | 1 | Frame type: audio `1`, ping `2`, ACK `3`, PONG `4` |
-| 6 | 2 | Header size (`24`) |
-| 8 | 4 | Sequence number |
-| 12 | 4 | Payload size in bytes |
-| 16 | 4 | Sample rate (`48000` for audio; `0` for control frames) |
-| 20 | 2 | Channels (`1` for audio; `0` for control frames) |
-| 22 | 2 | Bit depth (`16` for audio; `0` for control frames) |
+| 0 | 4 bytes | Unsigned sequence number (little-endian) |
+| 4 | 1–8192 bytes | Mono signed 16-bit little-endian PCM (48 kHz) |
 
-Client-to-OBS audio frames contain mono `s16le` PCM. Payloads must be non-empty,
-sample-aligned, and no larger than 8192 bytes. A ping has no payload or audio
-format fields. OBS replies with an ACK for an accepted audio frame or a PONG
-for a ping, echoing the sequence number. Control replies have no payload or
-audio format fields.
+The sequence number wraps modulo 2^32. The OBS plugin acknowledges an accepted
+message with a binary WebSocket message containing only the matching 4-byte
+sequence number. An ACK confirms validation and queueing, not that OBS has
+rendered the samples. The app measures RTT using its own monotonic clock and
+the matching ACK. WebSocket ping/pong is reserved for transport keepalive.
+Connection testing sends a silent audio test message and waits for its ACK
+without starting microphone capture.
 
-The sequence number is an unsigned 32-bit value and wraps modulo 2^32. The OBS
-ACK confirms that a complete frame was validated and queued; it does not mean
-the frame has already been rendered. Protocol v1 contains no cross-device
-timestamp, so it does not provide one-way latency. A mobile client can measure
-round-trip time by timing a request and its matching ACK/PONG on the same
-device.
+The standard sender drops new frames when its WebSocket send buffer reaches its
+backpressure threshold. The native sender uses a four-frame queue and drops the
+oldest queued frame on overflow to avoid stale audio accumulating.
 
-Both Android sender paths now use protocol v1. The connection-test action sends
-a ping and waits for its matching PONG without starting microphone capture.
-During streaming, the app matches audio ACKs to sent sequence numbers and
-measures round-trip time with the phone's monotonic clock.
-The standard sender drops new frames while its TCP send buffer is backpressured;
-the native sender uses a four-frame queue and drops the oldest queued frame on
-overflow to keep stale audio from accumulating.
-
-> **Compatibility:** Protocol v1 is not wire-compatible with older app/plugin
-> builds. Deploy the updated mobile app and OBS plugin together.
+> **Compatibility:** The WebSocket transport is not compatible with older
+> TCP-based app/plugin builds. Deploy the updated mobile app and OBS plugin
+> together.
 
 The OBS source properties report the active listener port, connection status,
 connected phone, listener errors, audio queue depth/age, dropped frames, and
@@ -165,7 +163,7 @@ at 48 kHz mono s16le; OBS output must be 48 kHz.
 - `src/App.tsx` — Navigation root
 - `src/screens/HomeScreen.tsx` — Main UI: connect, stream, mute, level meter
 - `src/services/AudioCaptureService.ts` — Bridge to native AudioRecord
-- `src/services/WiFiStreamService.ts` — TCP client to OBS
+- `src/services/WebSocketStreamService.ts` — standard WebSocket client to OBS
 - `src/types.ts` — Shared types & constants
 - `android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java` — Native AudioRecord capture
 - `obs-plugin/` — OBS plugin source, headers, tests, build, deployment scripts, documentation, and MSI definition
