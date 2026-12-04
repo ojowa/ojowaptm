@@ -653,6 +653,10 @@ export default function HomeScreen() {
             <Text style={styles.testButtonText}>Test</Text>
           </TouchableOpacity>
         </View>
+        <Text style={styles.helpText}>
+          Enter the OBS PC IP address and WebSocket port shown in the ojowaPTM
+          Microphone source properties in OBS. There is no auto-discovery.
+        </Text>
       </View>
 
       <View style={styles.card}>
