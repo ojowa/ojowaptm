@@ -970,5 +970,6 @@ const styles = StyleSheet.create({
   errorHint: {
     color: '#8e93a0',
     fontSize: 11,
-    marginBottom: 2,
-  });
+    marginBottom: 2
+  }
+});
