@@ -279,7 +279,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Locate signtool.exe (Windows SDK)
-        if: env.WINDOWS_SIGNING_CERT != ''
+        if: env.WINDOWS_SIGNING_CERT != '' && startsWith(github.ref, 'refs/tags/')
         env:
           WINDOWS_SIGNING_CERT: ${{ secrets.WINDOWS_SIGNING_CERT }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
@@ -303,7 +303,7 @@ jobs:
           echo "SIGNTOOL_PATH=$signtool" >> $env:GITHUB_OUTPUT
 
       - name: Code sign Windows OBS Plugin (Authenticode)
-        if: env.WINDOWS_SIGNING_CERT != ''
+        if: env.WINDOWS_SIGNING_CERT != '' && startsWith(github.ref, 'refs/tags/')
         env:
           WINDOWS_SIGNING_CERT: ${{ secrets.WINDOWS_SIGNING_CERT }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
@@ -373,7 +373,7 @@ jobs:
           echo "msi-name=${env:MSI_OUTPUT_NAME}" >> $env:GITHUB_OUTPUT
 
       - name: Code sign Windows OBS Plugin MSI (Authenticode)
-        if: env.WINDOWS_SIGNING_CERT != ''
+        if: env.WINDOWS_SIGNING_CERT != '' && startsWith(github.ref, 'refs/tags/')
         env:
           WINDOWS_SIGNING_CERT: ${{ secrets.WINDOWS_SIGNING_CERT }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
