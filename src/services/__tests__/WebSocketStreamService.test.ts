@@ -180,7 +180,7 @@ describe('WebSocketStreamService retry lifecycle', () => {
     expect(WebSocketStreamService.getIsReconnecting()).toBe(false);
   });
 
-  it('preserves the retry budget after an automatic retry connects', async () => {
+  it('resets the retry budget after an automatic retry connects', async () => {
     const stateChanges: Array<{
       connected: boolean;
       error: string | null;
@@ -200,7 +200,7 @@ describe('WebSocketStreamService retry lifecycle', () => {
     expect(stateChanges[stateChanges.length - 1]).toMatchObject({
       connected: false,
       reconnecting: true,
-      retryAttempt: 2,
+      retryAttempt: 1,
     });
   });
 

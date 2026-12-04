@@ -66,7 +66,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     private final AtomicBoolean isMuted = new AtomicBoolean(false);
     private final AtomicInteger nextSequence = new AtomicInteger(0);
     private final AtomicLong framesSent = new AtomicLong(0);
-    private final AtomicLong droppedAudioFrames = new AtomicLong(0);
+    private final AtomicLong droppedAudioPackets = new AtomicLong(0);
     private final BlockingQueue<AudioPacket> audioQueue =
         new ArrayBlockingQueue<>(MAX_QUEUED_AUDIO_FRAMES);
     private final Map<Integer, Long> pendingAcks = new ConcurrentHashMap<>();
@@ -193,9 +193,6 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
 
             audioQueue.clear();
             pendingAcks.clear();
-            nextSequence.set(0);
-            framesSent.set(0);
-            droppedAudioFrames.set(0);
             failureReported.set(false);
 
             recorder.startRecording();
@@ -228,6 +225,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
         double accumulatedSquares = 0.0;
         long accumulatedSamples = 0;
         long lastLevelEventAt = SystemClock.elapsedRealtime();
+        long lastStatsEventAt = lastLevelEventAt;
 
         while (isRunning.get()) {
             int read = recorder.read(audioBuffer, 0, audioBuffer.length);
@@ -268,12 +266,16 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
                 accumulatedSamples = 0;
                 lastLevelEventAt = now;
             }
+            if (now - lastStatsEventAt >= 1000) {
+                sendAudioStats();
+                lastStatsEventAt = now;
+            }
 
             byte[] frame = buildAudioMessage(sequence, pcm);
             AudioPacket packet = new AudioPacket(sequence, read / 2, frame);
             if (!audioQueue.offer(packet)) {
                 audioQueue.poll();
-                droppedAudioFrames.incrementAndGet();
+                droppedAudioPackets.incrementAndGet();
                 if (!audioQueue.offer(packet)) {
                     signalFailure("Could not queue captured audio");
                     break;
@@ -417,7 +419,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
                 break;
             }
         }
-        Log.i(TAG, "Network worker stopped; dropped frames=" + droppedAudioFrames.get());
+        Log.i(TAG, "Network worker stopped; dropped packets=" + droppedAudioPackets.get());
     }
 
     private void handleAcknowledgement(ByteString message) {
@@ -468,9 +470,20 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             promise.reject("E_STOP_TIMEOUT", "Audio workers did not stop in time");
             return;
         }
-        framesSent.set(0);
         Log.i(TAG, "Audio capture stopped");
         promise.resolve("stopped");
+    }
+
+    @ReactMethod
+    public void resetSessionMetrics(Promise promise) {
+        if (isRunning.get()) {
+            promise.reject("E_AUDIO_BUSY", "Cannot reset metrics while streaming");
+            return;
+        }
+        framesSent.set(0);
+        droppedAudioPackets.set(0);
+        nextSequence.set(0);
+        promise.resolve(null);
     }
 
     private synchronized boolean stopAndReleaseResources() {
@@ -659,6 +672,16 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
         reactContext
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
             .emit("onRtt", params);
+    }
+
+    private void sendAudioStats() {
+        WritableMap params = Arguments.createMap();
+        params.putDouble("droppedPackets", droppedAudioPackets.get());
+        params.putInt("queuedPackets", audioQueue.size());
+        params.putInt("pendingAcks", pendingAcks.size());
+        reactContext
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+            .emit("onAudioStats", params);
     }
 
     private void sendError(String message) {

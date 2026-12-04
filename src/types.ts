@@ -18,6 +18,9 @@ export type StreamErrorType = 'network' | 'audio' | 'config' | 'unknown';
 export interface StreamMetrics {
   rttMs: number | null;
   lastAckAtMonotonicMs: number | null;
+  phoneDroppedPackets: number | null;
+  phoneQueuedPackets: number | null;
+  pendingAcknowledgements: number | null;
 }
 
 export interface StreamState {
@@ -69,4 +72,3 @@ export const AUDIO_SOURCE_OPTIONS: { value: AudioSource; label: string }[] = [
 ];
 
 export const DEFAULT_OBS_PORT = 4455;
-export const DEFAULT_DISCOVERY_PORT = 8766;

@@ -202,6 +202,7 @@ export class WebSocketStreamService {
       this.clearConnectTimer(session);
       session.connected = true;
       session.reconnecting = false;
+      session.retryAttempts = 0;
       session.backpressureReported = false;
       session.onStateChange({
         connected: true,

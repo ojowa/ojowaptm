@@ -7,13 +7,12 @@ duplicate the existing build, CI, packaging, and deployment boundary. The
 transport is now separated from OBS source registration and rendering: a
 WebSocket server handles HTTP upgrade, binary message boundaries, protocol
 validation, acknowledgements, client lifecycle, and port rebinding, while the
-OBS source owns audio buffering, discovery, status, and rendering.
+OBS source owns audio buffering, status, and rendering.
 
 ## Runtime Architecture
 
 ```text
 Android app
-  ├─ UDP discovery → plugin discovery service (port 8766)
   └─ ws://<OBS-host>:4455/audio
        subprotocol: ojowaptm-audio-v1
        binary PCM messages and binary sequence ACKs
@@ -36,9 +35,7 @@ round-trip timing.
 The plugin accepts one audio client at a time and only upgrades `/audio`
 requests offering the expected subprotocol. It closes malformed, text, oversized,
 or rejected messages with a protocol error. An idle client is closed after ten
-seconds. Discovery retains the existing `OPTM_DISC_RESP|port|OBS Studio`
-response and advertises the active WebSocket port only after the listener binds.
-The default WebSocket port is 4455; UDP discovery remains on 8766. Because
+seconds. The default WebSocket port is 4455. Because
 4455 is also commonly used by OBS's built-in WebSocket server, bind failures
 are surfaced in the source properties and the port can be changed there.
 
@@ -62,7 +59,7 @@ obs-plugin/
 
 - `audio_websocket_server.*` isolates the WebSocket lifecycle and maps each
   complete binary message to a validated audio callback.
-- `ojowaPTM-audio-source.cpp` owns OBS source registration, UDP discovery,
+- `ojowaPTM-audio-source.cpp` owns OBS source registration,
   active-port rebinds, audio status, jitter-buffer ingestion, and rendering.
 - `include/ojowaptm/protocol.hpp` defines the language-independent message
   contract shared with the mobile app.
@@ -86,4 +83,4 @@ location. CTest covers protocol encoding/validation, PCM conversion, and jitter
 buffer behavior.
 
 For the complete mobile/plugin message contract and operational steps, see
-the repository's `README.md` and `docs/AUDIO_PIPELINE.md`.
+the repository's [`../README.md`](../README.md) and [`./AUDIO_PIPELINE.md`](./AUDIO_PIPELINE.md).

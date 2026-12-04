@@ -55,7 +55,6 @@
 OBS_DECLARE_MODULE()
 
 static const uint16_t DEFAULT_OBS_PORT = 4455;
-static const uint16_t DEFAULT_DISCOVERY_PORT = 8766;
 static const char *OBS_SOURCE_ID = "ojowaptm_audio_source";
 static const char *OBS_SOURCE_NAME = "ojowaPTM Microphone";
 
@@ -64,7 +63,6 @@ using namespace std::chrono_literals;
 struct ojowaptm_audio_data {
     obs_source_t *source;
     std::thread *net_thread;
-    std::thread *discovery_thread;
     std::atomic<bool> running{false};
 
     ojowaptm::PcmJitterBuffer audio_buffer;
@@ -322,111 +320,6 @@ static void *net_thread_proc(void *param) {
     return nullptr;
 }
 
-// Discovery thread for auto-discovery by phone app
-static void *discovery_thread_proc(void *param) {
-    ojowaptm_audio_data *data = static_cast<ojowaptm_audio_data *>(param);
-
-#ifdef _WIN32
-    WSADATA wsaData;
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-        blog(LOG_ERROR, "ojowaPTM: discovery WSAStartup failed (err=%d)", SOCK_ERRNO);
-        return nullptr;
-    }
-#endif
-
-#ifdef _WIN32
-    SOCKET sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-#else
-    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
-#endif
-
-#ifdef _WIN32
-    if (sockfd == INVALID_SOCKET) {
-#else
-    if (sockfd < 0) {
-#endif
-        blog(LOG_ERROR, "ojowaPTM: failed to create discovery socket (err=%d)", SOCK_ERRNO);
-#ifdef _WIN32
-        WSACleanup();
-#endif
-        return nullptr;
-    }
-
-    int opt = 1;
-    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
-    setsockopt(sockfd, SOL_SOCKET, SO_BROADCAST, (const char *)&opt, sizeof(opt));
-    set_nonblocking(sockfd);
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(DEFAULT_DISCOVERY_PORT);
-
-    if (bind(sockfd, (sockaddr *)&addr, sizeof(addr)) < 0) {
-        blog(LOG_ERROR, "ojowaPTM: discovery bind failed on port %d (err=%d)", DEFAULT_DISCOVERY_PORT, SOCK_ERRNO);
-        SOCK_CLOSE(sockfd);
-#ifdef _WIN32
-        WSACleanup();
-#endif
-        return nullptr;
-    }
-
-    blog(LOG_INFO, "ojowaPTM: discovery listening on port %d", DEFAULT_DISCOVERY_PORT);
-
-    const char *DISCOVERY_MAGIC = "OPTM_DISCOVER";
-    fd_set readfds;
-    timeval timeout;
-    uint8_t buf[1024];
-
-    while (data->running.load()) {
-        FD_ZERO(&readfds);
-        FD_SET(sockfd, &readfds);
-        timeout.tv_sec = 0;
-        timeout.tv_usec = 200000;
-
-        int activity = select((int)sockfd + 1, &readfds, nullptr, nullptr, &timeout);
-        if (activity < 0) {
-            if (SOCK_ERRNO == SOCK_EINTR) continue;
-            break;
-        }
-        if (activity == 0) continue;
-
-        if (FD_ISSET(sockfd, &readfds)) {
-            sockaddr_in client_addr{};
-#ifdef _WIN32
-            int client_addr_len = sizeof(sockaddr_in);
-#else
-            socklen_t client_addr_len = sizeof(sockaddr_in);
-#endif
-            ssize_t n = recvfrom(sockfd, reinterpret_cast<char *>(buf), sizeof(buf), 0,
-                                 (sockaddr *)&client_addr, &client_addr_len);
-            if (n <= 0) continue;
-
-            // Check if it's a discovery request
-            if (n >= (ssize_t)strlen(DISCOVERY_MAGIC) && 
-                memcmp(buf, DISCOVERY_MAGIC, strlen(DISCOVERY_MAGIC)) == 0) {
-                
-                // Send discovery response with actual listen_port from data
-                const uint16_t port = data->bound_listen_port.load();
-                if (port == 0)
-                    continue;
-                std::string response = std::string("OPTM_DISC_RESP|") + 
-                    std::to_string(port) + "|" + "OBS Studio";
-                
-                sendto(sockfd, response.c_str(), response.length(), 0,
-                       (sockaddr *)&client_addr, sizeof(client_addr));
-                blog(LOG_INFO, "ojowaPTM: discovery response sent to client");
-            }
-        }
-    }
-
-    SOCK_CLOSE(sockfd);
-#ifdef _WIN32
-    WSACleanup();
-#endif
-    return nullptr;
-}
-
 // Check if IP is a private LAN address (not virtual/VPN)
 static bool is_lan_ip(const char* ip_str) {
     if (!ip_str) return false;
@@ -586,7 +479,6 @@ static void *ojowaptm_audio_create(obs_data_t *settings, obs_source_t *source) {
     obs_data_set_string(settings, "audio_status", "Waiting for audio");
 
     data->net_thread = new std::thread(net_thread_proc, data);
-    data->discovery_thread = new std::thread(discovery_thread_proc, data);
     return data;
 }
 
@@ -596,10 +488,6 @@ static void ojowaptm_audio_destroy(void *data) {
     if (d->net_thread) {
         d->net_thread->join();
         delete d->net_thread;
-    }
-    if (d->discovery_thread) {
-        d->discovery_thread->join();
-        delete d->discovery_thread;
     }
     delete d;
 }
@@ -678,7 +566,7 @@ static obs_properties_t *ojowaptm_audio_properties(void *data) {
     obs_properties_add_text(props, "bound_port", "Active WebSocket Port", OBS_TEXT_INFO);
     obs_properties_add_text(props, "queue_depth_ms", "Audio Queue (ms)", OBS_TEXT_INFO);
     obs_properties_add_text(props, "queue_age_ms", "Oldest Audio (ms)", OBS_TEXT_INFO);
-    obs_properties_add_text(props, "dropped_frames", "Dropped Audio Frames",
+    obs_properties_add_text(props, "dropped_frames", "Dropped Audio Packets",
                             OBS_TEXT_INFO);
     obs_properties_add_text(props, "audio_status", "Audio Status", OBS_TEXT_INFO);
     obs_properties_add_int(props, "listen_port", "WebSocket Listen Port", 1024, 65535, 1);

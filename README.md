@@ -40,24 +40,23 @@ npm start
 1. Connect your phone and PC to the same WiFi network.
 2. Find your phone's IP address shown on the app screen.
 3. In OBS, add the **ojowaPTM Microphone** audio source. The plugin starts its
-   WebSocket and UDP discovery listeners when this source instance is created.
-4. In the app, scan for OBS or enter the **OBS PC IP address** and active port
+   WebSocket listener when this source instance is created.
+4. In the app, enter the **OBS PC IP address** and active port
    shown in the OBS source properties (default `4455`).
 5. Tap **START STREAMING**.
 6. Your phone's mic audio now appears in OBS.
 
 The source's **WebSocket Listen Port** setting is applied while the source is
-running. The plugin reports port `0` during a rebind or bind failure and
-discovery only advertises the WebSocket port after it has successfully bound.
-Discovery uses UDP port `8766`; allow it and the configured WebSocket port
-through the PC firewall. Port `4455` is also commonly used by OBS's built-in
-WebSocket server, so choose a different plugin port if it cannot bind.
-Standard-mode automatic reconnect uses up to 10 retries with a 1–10 second
-increasing delay. Tap **CANCEL CONNECTION** while connecting or **STOP
-STREAMING** while live to cancel retries and release the stream. The app locks
-its target host and port for the duration of a connection session; cancel or
-stop before changing them. The OBS plugin applies its **Listen Port** change by
-rebinding its listener.
+running. The plugin reports port `0` during a rebind or bind failure.
+Port `4455` is also commonly used by OBS's built-in WebSocket server,
+so choose a different plugin port if it cannot bind.
+Both streaming modes automatically reconnect network failures with up to 10
+consecutive retries and a 1–10 second increasing delay; a successful
+reconnection resets the retry budget. Tap **CANCEL CONNECTION** while
+connecting or **STOP STREAMING** while live to cancel retries and release the
+stream. The app locks its target host and port for the duration of a connection
+session; cancel or stop before changing them. The OBS plugin applies its
+**Listen Port** change by rebinding its listener.
 
 ## Security Note
 
@@ -85,8 +84,7 @@ cmake --build .
 
 Copy the resulting `ojowaPTM-obs.dll` (Windows) or `.so` (Linux) to the OBS
 plugin directory, restart OBS, and add "ojowaPTM Microphone" as an audio
-source. The listener and discovery service are active while that source
-instance exists.
+source. The WebSocket listener is active while that source instance exists.
 
 ## Checks and Android release signing
 
@@ -158,17 +156,24 @@ oldest queued frame on overflow to avoid stale audio accumulating.
 > TCP-based app/plugin builds. Deploy the updated mobile app and OBS plugin
 > together.
 
+The phone's streaming screen reports native queue depth, pending acknowledgments,
+and dropped packets; transport ACK RTT measures receipt/queueing, not playback.
 The OBS source properties report the active listener port, connection status,
-connected phone, listener errors, audio queue depth/age, dropped frames, and
+connected phone, listener errors, audio queue depth/age, dropped packets, and
 whether the OBS output format is supported. Audio is currently accepted only
 at 48 kHz mono s16le; OBS output must be 48 kHz.
 
 ## Files
 - `src/App.tsx` — Navigation root
 - `src/screens/HomeScreen.tsx` — Main UI: connect, stream, mute, level meter
-- `src/services/AudioCaptureService.ts` — Bridge to native AudioRecord
-- `src/services/WebSocketStreamService.ts` — standard WebSocket client to OBS
+- `src/screens/StreamingScreen.tsx` — Streaming screen: RTT, meters, stop/mute
+- `src/services/AudioCaptureService.ts` — Bridge to native AudioRecord (standard mode)
+- `src/services/WebSocketStreamService.ts` — WebSocket client, reconnects, backpressure, ACK RTT
+- `src/services/ObsProtocol.ts` — Shared message encoding and ACK tracking
+- `src/services/UltraLowLatencyStreamService.ts` — Native capture lifecycle, reconnects, transport metrics
 - `src/types.ts` — Shared types & constants
 - `android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java` — Native AudioRecord capture
 - `obs-plugin/` — OBS plugin source, headers, tests, build, deployment scripts, documentation, and MSI definition
-- `obs-plugin/docs/OBS_PLUGIN_ARCHITECTURE.md` — OBS plugin architecture audit and implementation status
+- `docs/obs-plugin-architecture.md` — OBS plugin architecture audit and implementation status
+- `docs/obs-plugin-deployment.md` — MSI build and deployment guide
+- `docs/AUDIO_PIPELINE.md` — Audio pipeline and WebSocket audio contract

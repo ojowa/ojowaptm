@@ -1,27 +1,58 @@
 # Mobile-to-OBS End-to-End Audit
 
 **Date:** 2026-12-02
-**Scope:** Android mobile audio capture, connection and discovery, transport, OBS plugin ingestion and rendering, mobile UI state, and latency reporting.
+**Scope:** Android mobile audio capture, connection, transport, OBS plugin ingestion and rendering, mobile UI state, and latency reporting.
 **Type:** Code audit and phased remediation record. Findings describe the original code; implementation status is tracked below.
 
 ## Executive summary
 
-The project has two audio paths:
+The project streams Android microphone audio to OBS over WiFi using WebSocket.
 
-1. **Standard mode:** Android `AudioRecord` emits Base64 PCM through the React Native bridge; JavaScript decodes and packages it; a TCP client sends it to the OBS plugin.
-2. **Ultra-low-latency mode:** Android `AudioRecord` and a Java TCP socket send PCM directly to the OBS plugin.
+**Transport:** Both Android senders use `ws://<OBS-host>:4455/audio` with subprotocol
+`ojowaptm-audio-v1`; binary messages carry a little-endian sequence number and
+mono s16le PCM (48 kHz).
 
-The OBS plugin accepts the connection, interprets a custom header, queues received bytes, and exposes an OBS audio source. The main reliability and correctness concerns are:
+**Two sender paths:**
 
-- The TCP protocol has no payload-length framing, although the receiver assumes packet boundaries that TCP does not provide.
-- The timestamp encoding in standard mode is reversed, and the low-latency mode uses a clock that the OBS plugin cannot compare.
-- The mobile latency display does not receive a latency measurement; it references state that is not defined.
-- Standard-mode mute uses a stale React state value.
-- Disconnect and error paths can leave microphone capture running.
-- OBS rendering does not properly convert the phone's mono stream to OBS's requested channel layout.
-- The documented first-time setup order can attempt a connection before the OBS source has started its listener.
+1. **Standard mode:** Android `AudioRecord` emits PCM through the React Native
+   bridge; TypeScript packages it into WebSocket binary messages.
+2. **Ultra-low-latency mode:** Android `AudioRecord` and a native WebSocket send
+   PCM directly, bypassing the JS bridge for audio data.
+
+**OBS plugin:** Accepts the WebSocket connection, validates the protocol,
+queues audio in a bounded jitter buffer (~250 ms), and exposes an OBS audio
+source that renders mono s16le to float planar output.
+
+The main operational concerns remaining before release:
+
+- Live device testing has not yet been performed against a phone and OBS.
+- First-time setup order should be explicit (add OBS source before connecting).
+- OBS channel conversion needs live validation in mono/stereo configurations.
+- Old signing material remains in Git history and must be cleaned up.
 
 These are code-inspection findings. No physical-device or live OBS network test was performed.
+
+## Current state summary (WebSocket transport)
+
+The project has migrated from raw TCP to WebSocket. Both Android senders now use
+`ws://<OBS-host>:4455/audio` with subprotocol `ojowaptm-audio-v1`; binary message
+boundaries carry a little-endian sequence number and mono s16le PCM, and the
+plugin returns four-byte binary ACKs.
+
+| Area | Status |
+|------|--------|
+| Protocol framing | ✅ WebSocket message boundaries replace TCP stream framing |
+| Timestamp/RTT | ✅ Matching-ACK RTT using phone monotonic clock (`performance.now()`) |
+| Mute | ✅ Standard mode sends silence PCM via `isMutedRef`; low-latency uses native mute |
+| Teardown | ✅ Centralized, idempotent stop/cleanup across stop, disconnect, error, unmount |
+| Connection test | ✅ Network-only ping/PONG; no microphone capture |
+| Retries | ✅ Capped at 10 attempts with 1–10 s increasing delay, shared session budget |
+| Port changes | ✅ Listener rebinds and advertises active bound port |
+| TypeScript | ✅ `tsc --noEmit` passes |
+| Tests | ✅ 4 suites, 20 tests pass (`npm test -- --runInBand`) |
+| Android build | ✅ `:app:compileDebugJavaWithJavac` passes |
+| Plugin build | ✅ Windows DLL builds; CTest passes (2/2) |
+| Live device testing | ⚠️ Not yet performed against a phone + running OBS |
 
 ## Current transport status
 
@@ -30,14 +61,14 @@ they are historical and are superseded for the current transport by the
 WebSocket migration. Both Android senders now use `ws://<OBS-host>:4455/audio`
 with subprotocol `ojowaptm-audio-v1`; binary message boundaries carry a
 little-endian sequence number and mono s16le PCM, and the plugin returns
-four-byte binary ACKs. UDP discovery remains on port 8766. The plugin's
+four-byte binary ACKs. The plugin's
 WebSocket endpoint is separated into `obs-plugin/src/audio_websocket_server.*`,
 and its source properties expose WebSocket port/status and bind failures.
 
 The current protocol, deployment caveats, and plugin structure are documented
-in [AUDIO_PIPELINE.md](./docs/AUDIO_PIPELINE.md),
-[OBS_PLUGIN_ARCHITECTURE.md](./obs-plugin/docs/OBS_PLUGIN_ARCHITECTURE.md), and
-the [README protocol section](./README.md#websocket-protocol). This migration
+in [AUDIO_PIPELINE.md](./AUDIO_PIPELINE.md),
+[OBS Plugin Architecture](./obs-plugin-architecture.md), and
+the [README protocol section](../README.md#websocket-protocol). This migration
 was build- and unit-validated; live Android/OBS network behavior still needs
 device-level testing.
 
@@ -48,7 +79,7 @@ Phase 1 implemented the OBS/plugin receiver and protocol-v1 contract. At that st
 - **Protocol contract:** Defined the 24-byte little-endian v1 header in the README and plugin protocol header. It includes magic, version, frame type, header size, sequence, payload size, sample rate, channels, and bit depth. Audio is currently limited to 48 kHz mono s16le with payloads up to 8192 bytes.
 - **TCP parsing and responses:** Added a buffered parser for fragmented and coalesced TCP data, validates header and payload bounds, queues complete frames, replies with ACK after accepting audio into the queue, and replies with PONG to pings.
 - **Queue and audio output:** Queue is bounded to approximately 250 ms and reports depth, age, and dropped-frame metrics. OBS rendering converts mono s16le to float planar output, duplicates mono to each requested output channel (up to 8), fills fixed 1024-frame blocks, and reports unsupported OBS output sample rates/channel counts.
-- **Listener lifecycle and documentation:** Listener and discovery remain tied to an OBS source instance. Port changes trigger a rebind, discovery reports the active bound port, and source properties expose listener/connection status and errors. README now instructs users to add the OBS source before scanning or connecting.
+- **Listener lifecycle and documentation:** Listener remains tied to an OBS source instance. Port changes trigger a rebind, and source properties expose listener/connection status and errors. README now instructs users to add the OBS source before connecting.
 - **Verification:** Windows Release build succeeded for `ojowaPTM-obs` and `ojowaPTM-protocol-tests`; CTest passed the protocol test (1/1). Tests cover golden bytes, fragmented/coalesced frames, malformed headers, control frames, and truncated input. No live OBS/Android integration test was performed.
 - **Still requiring integration verification:** Phase 2 has since updated both mobile senders and added ACK/PONG handling (see below). The complete app/plugin path, conversion behavior, and listener rebind have not yet been exercised against a running OBS instance and phone.
 
@@ -56,7 +87,7 @@ Phase 1 implemented the OBS/plugin receiver and protocol-v1 contract. At that st
 
 Both Android sender paths now use protocol v1. The README's old-build warning has been replaced with a coordinated app/plugin compatibility note.
 
-- **Standard React Native sender:** Added the production frame encoder and incremental ACK/PONG parser in [ObsProtocol.ts](./src/services/ObsProtocol.ts). The service assigns wrapping sequence numbers, matches acknowledgements using `performance.now()`, parses fragmented/coalesced responses, honors the TCP library's write backpressure, and drops new audio rather than growing a stale-data queue. Protocol tests exercise golden audio bytes, fragmented/coalesced control responses, malformed control frames, duplicate/unknown ACKs, and fake-clock RTT.
+- **Standard React Native sender:** Added the production frame encoder and incremental ACK/PONG parser in [ObsProtocol.ts](./../src/services/ObsProtocol.ts). The service assigns wrapping sequence numbers, matches acknowledgements using `performance.now()`, parses fragmented/coalesced responses, honors the TCP library's write backpressure, and drops new audio rather than growing a stale-data queue. Protocol tests exercise golden audio bytes, fragmented/coalesced control responses, malformed control frames, duplicate/unknown ACKs, and fake-clock RTT.
 - **Native low-latency sender:** Replaced capture-thread socket writes with a bounded four-frame producer/consumer queue, a network writer, and a dedicated ACK reader. ACKs are matched by sequence using Android's monotonic clock. Oldest queued audio is discarded on overflow; ACK timeout, socket, and capture failures emit native errors for the JS stream service to stop and clean up.
 - **Connection test and UI:** The Test button now calls a native ping/PONG check on a temporary socket. It does not request microphone permission or start `AudioRecord`. Streaming UI reports **OBS round-trip time** from matching audio ACKs, not one-way latency.
 - **Verification:** `npm test -- --runInBand` passes (2 suites, 12 tests); `tsc --noEmit` passes; Android `:app:compileDebugJavaWithJavac` succeeds; targeted ESLint reports no errors (three existing HomeScreen warnings remain). `npm audit --omit=dev` reports 10 dependency advisories, including critical `cross-spawn` and high `image-size`; no broad dependency upgrades were applied because some suggested fixes require a breaking React Native upgrade.
@@ -75,11 +106,10 @@ Phase 3 hardens lifecycle ownership, makes mute/source controls truthful, and re
 
 ## Phase 4 implementation status
 
-- **Discovery ownership:** Each native scan now owns its UDP socket, worker future, cancellation flag, and scan ID. Scans execute serially; cancellation closes only the matching scan. HomeScreen owns and removes the exact event subscriptions and timeout, ignores stale scan IDs, validates IPv4/port/response fields, and offers an explicit cancel action. Empty scans show a listener/firewall message distinct from malformed-response errors.
 - **Reconnect behavior:** Wi-Fi retries now share one connection session and retry budget across all attempts. There are up to 10 retries with increasing 1–10 second delays. Explicit stop cancels the retry timer and resolves a pending connect; socket callbacks are guarded by session and socket identity. The UI shows retry progress and permits cancelling an initial connection or stopping a live reconnect.
-- **Port behavior:** The plugin already rebinds when `listen_port` changes. It clears the advertised bound port before rebinding, sets it only after a successful bind, clears it on failure, and discovery skips responses while the bound port is zero. README now documents the live rebind, active port, discovery/TCP firewall ports, and retry/cancel behavior.
+- **Port behavior:** The plugin already rebinds when `listen_port` changes. It clears the advertised bound port before rebinding, sets it only after a successful bind, clears it on failure. README now documents the live rebind, active port, TCP firewall ports, and retry/cancel behavior.
 - **Verification:** `npm test -- --runInBand` passes (4 suites, 20 tests), including retry exhaustion, budget preservation across successful retry, explicit and reentrant cancellation, and stale socket close. `tsc --noEmit`, Android `:app:compileDebugJavaWithJavac`, and `git diff --check` pass. Targeted ESLint reports no errors (three existing HomeScreen warnings remain).
-- **Still requiring device verification:** UDP broadcast discovery, real firewall outcomes, and OBS listener rebind behavior have not been tested with a phone and running OBS instance.
+- **Still requiring device verification:** Real firewall outcomes, and OBS listener rebind behavior have not been tested with a phone and running OBS instance.
 
 ## Severity guide
 
@@ -89,164 +119,119 @@ Phase 3 hardens lifecycle ownership, makes mute/source controls truthful, and re
 
 ## Findings
 
-### P1 — New-user setup order can connect before the OBS listener exists
+### Current findings (WebSocket transport)
 
-The plugin registers its source during module load, but the TCP listener and discovery listener are started by the source instance's create callback. The README instructs users to tap **START STREAMING** before adding the OBS source. On a fresh setup, the connection or discovery scan can therefore happen before the listener exists.
+These findings apply to the current WebSocket-based transport and require
+attention before release.
 
-**Evidence:** [README setup steps](./README.md#usage), [OBS source creation and listener startup](./obs-plugin/src/ojowaPTM-audio-source.cpp#L598), [module registration](./obs-plugin/src/ojowaPTM-audio-source.cpp#L726).
+#### P1 — New-user setup order can connect before the OBS listener exists
 
-**Recommendation:** Either start the listener independently of an OBS source instance, or make the required order explicit: add the `ojowaPTM Microphone` source in OBS first, then scan/connect from the phone.
+The plugin registers its source during module load, but the WebSocket listener
+is started by the source instance's create callback. The README instructs users
+to add the OBS source before connecting from the phone. On a fresh setup, the
+connection can therefore happen before the listener exists.
 
-### P1 — TCP stream has no payload framing
+**Evidence:** [README setup steps](./../README.md#usage), [OBS source creation and listener startup](./../obs-plugin/src/ojowaPTM-audio-source.cpp), [module registration](./../obs-plugin/src/ojowaPTM-audio-source.cpp).
 
-The mobile sender writes an 18-byte header followed by PCM for every audio callback. The OBS receiver reads 18 bytes as a header and then treats subsequent `recv` data as PCM, without knowing the payload length. TCP is a byte stream: a read may return only part of a write or combine bytes from multiple writes. If a body read includes the next header, those header bytes are queued as audio and the following PCM can be interpreted as a header. This can cause audio corruption, bad-magic disconnects, and timing-dependent behavior.
+**Recommendation:** Either start the listener independently of an OBS source
+instance, or make the required order explicit: add the `ojowaPTM Microphone`
+source in OBS first, then scan/connect from the phone.
 
-**Evidence:** [Mobile packet construction](./src/services/WiFiStreamService.ts#L176), [OBS header and body reads](./obs-plugin/src/ojowaPTM-audio-source.cpp#L227), [OBS body queueing](./obs-plugin/src/ojowaPTM-audio-source.cpp#L308).
+#### P1 — OBS audio rendering channel mapping not live-tested
 
-**Recommendation:** Add explicit framing, such as a payload length, and parse a buffered TCP stream. Do not rely on `write`/`recv` boundaries as audio packet boundaries.
+The plugin converts mono s16le input to float planar output and duplicates mono
+to each requested output channel (up to 8). This is build-verified and covered
+by unit tests, but tone/channel behavior has not been tested in a live OBS
+session with mono and stereo output configurations.
 
-### P1 — Standard-mode timestamp is encoded in the wrong 32-bit order
+**Evidence:** [OBS render conversion](./../obs-plugin/src/ojowaPTM-audio-source.cpp).
 
-The standard sender writes the high 32 bits first and low 32 bits second, both little-endian. The OBS plugin reconstructs the complete 64-bit value as little-endian, where the low 32 bits must come first. The resulting timestamp is not the original send time and can produce invalid or ignored latency values.
+**Recommendation:** Validate mono input produces correct audio without
+speed/pitch change in mono and stereo OBS configurations; confirm all output
+channel planes are populated.
 
-The unit test repeats the same high-then-low construction instead of testing the production helper against the receiver's interpretation, so it does not catch this mismatch.
+#### P1 — Transport is unauthenticated and unencrypted
 
-**Evidence:** [Standard timestamp encoding](./src/services/WiFiStreamService.ts#L213), [OBS timestamp decoding](./obs-plugin/src/ojowaPTM-audio-source.cpp#L257), [duplicated test helper](./src/services/__tests__/WiFiStreamService.test.ts#L12), [timestamp test](./src/services/__tests__/WiFiStreamService.test.ts#L65).
+The plugin listens on all interfaces and accepts plain `ws://` audio. There is
+no TLS and no authentication. The README already warns to use trusted networks;
+treat network trust as a deployment requirement.
 
-**Recommendation:** Encode and decode the timestamp using one specified 64-bit little-endian representation, and add a test that uses the production encoder and independently validates the exact wire bytes.
+**Recommendation:** Preserve the security note. Consider TLS and authentication
+as a separate future design; do not ship without the trusted-network warning.
 
-### P1 — Low-latency timestamps use incompatible clocks
+#### P3 — Release signing credentials must not be committed
 
-The low-latency Android sender uses `SystemClock.elapsedRealtimeNanos()`, which is monotonic time since device boot. The OBS plugin subtracts this value from `std::chrono::system_clock`, which is wall-clock epoch time. These clocks do not share an origin, so the subtraction does not measure transport latency.
+The previously used Android signing material was present in repository history.
+A replacement certificate is configured for app version 1.0.6 (version code 4).
+The old signing material remains in Git history and must not be reused.
 
-**Evidence:** [Android timestamp generation](./android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java#L256), [OBS wall-clock latency calculation](./obs-plugin/src/ojowaPTM-audio-source.cpp#L274).
+**Recommendation:** Keep signing configuration in protected local/CI secrets.
+Perform repository-history cleanup and remove old remote secrets. Existing
+sideloaded installs signed with the previous certificate must be uninstalled
+before installing the replacement build.
 
-**Recommendation:** Use a clock model that is meaningful across devices. A sender timestamp requires clock synchronization to provide one-way latency; otherwise measure a round trip or report a more limited metric.
+---
 
-### P1 — Mobile latency UI has no valid latency data source
+### Legacy findings (superseded by WebSocket migration)
 
-`StreamingScreen` reads `state.last_latency_ms`, but `StreamState` does not define this property and the mobile code does not transfer the plugin's latency setting into mobile state. The “Last send” label instead reports elapsed time since the JavaScript audio callback timestamp; it is not network latency or end-to-end latency. The UI also displays fixed latency estimates that are not measured.
+The following findings described the pre-migration raw TCP transport. They are
+retained for historical reference only; all have been resolved by the WebSocket
+migration documented in [Phase 2](#phase-2-implementation-status).
 
-**Evidence:** [Latency display](./src/screens/StreamingScreen.tsx#L112), [stream state type](./src/types.ts#L15), [fixed latency estimate](./src/screens/HomeScreen.tsx#L478).
-
-**Recommendation:** Establish a real latency data path and label the measured quantity precisely. Until then, remove or rename the latency meter and avoid fixed estimates presented as measured performance.
-
-### P1 — OBS audio rendering does not properly map mono input to output channels
-
-The mobile default is mono. The plugin parses the incoming channel count, but its render callback calculates frame count using OBS's requested output channel count and writes only `output[0].data[0]`. It does not populate the remaining output channel planes or explicitly convert the incoming mono samples to the requested layout. With a multichannel OBS output, the source can produce incorrectly arranged or incomplete audio.
-
-**Evidence:** [Incoming channel field](./obs-plugin/src/ojowaPTM-audio-source.cpp#L272), [OBS render conversion](./obs-plugin/src/ojowaPTM-audio-source.cpp#L635), [single output-plane assignment](./obs-plugin/src/ojowaPTM-audio-source.cpp#L666).
-
-**Recommendation:** Convert input samples to the requested OBS layout explicitly, populate every required output plane, and validate with mono and stereo OBS configurations.
-
-### P1 — Standard-mode mute can leave the microphone transmitting
-
-The standard-mode PCM callback checks `state.isMuted`, but that callback closes over the state value from when streaming started. A later React state update does not update the captured value. The UI can therefore indicate that the microphone is muted while the callback continues to send PCM. The low-latency path separately calls the native mute method, so behavior differs by mode.
-
-**Evidence:** [Mute toggle](./src/screens/HomeScreen.tsx#L111), [standard-mode PCM callback](./src/screens/HomeScreen.tsx#L211), [native mute call](./src/screens/HomeScreen.tsx#L114).
-
-**Recommendation:** Use a current mutable ref or an explicit mute control in the standard capture/send path. Verify that no non-silent PCM is sent while muted.
-
-### P1 — Connection loss can leave standard-mode capture running
-
-When the transport reports a disconnect, `handleStateChange` changes `isStreaming` to false but does not stop `AudioCaptureService`. The active screen is removed, while the microphone module can continue capturing. The home-screen unmount cleanup disconnects Wi-Fi but does not stop audio capture. A later start can hit the capture service's “already capturing” early return, retaining the previous callback.
-
-The asynchronous audio-error callback also updates the error state without stopping capture or transport.
-
-**Evidence:** [Connection state handler](./src/screens/HomeScreen.tsx#L242), [screen cleanup effect](./src/screens/HomeScreen.tsx#L268), [capture service early return](./src/services/AudioCaptureService.ts#L24), [audio error callback](./src/screens/HomeScreen.tsx#L222).
-
-**Recommendation:** Centralize stream teardown and invoke it for explicit stop, TCP disconnect, capture errors, startup failures, and component unmount. Ensure capture is stopped before a new session can start.
-
-### P1 — “Test” can start and transmit a real microphone stream
-
-The connection-test button calls the low-latency `connect` method, which configures microphone capture and sends PCM after connecting. It waits 3.5 seconds before reporting the result. The test path does not request microphone permission itself, and it calls async disconnect without awaiting completion.
-
-**Evidence:** [Test handler](./src/screens/HomeScreen.tsx#L297), [low-latency capture startup](./src/services/UltraLowLatencyStreamService.ts#L146), [disconnect method](./src/services/UltraLowLatencyStreamService.ts#L234).
-
-**Recommendation:** Make connection testing a network-only operation. It should not capture or transmit microphone audio, and it should await socket cleanup before reporting success.
-
-### P2 — Wi-Fi connection timeouts can become unhandled rejections
-
-The TCP service rejects its connection promise on timeout. `toggleStream` has a `try/finally` but no `catch`, so it clears the connecting state without reliably translating the rejection into a user-visible error.
-
-**Evidence:** [Wi-Fi connection promise and timeout](./src/services/WiFiStreamService.ts#L78), [stream-start handler](./src/screens/HomeScreen.tsx#L168).
-
-**Recommendation:** Catch connection errors, update the UI with a useful network error, and ensure partially initialized capture/socket resources are cleaned up.
-
-### P2 — Changing the OBS port can advertise a port that is not listening
-
-The network thread reads the configured port once and binds its TCP listener to that port. The OBS settings update callback later changes `data->listen_port`, and discovery uses the new value, but the existing listener is not rebound. After a port change, discovery can direct the phone to a port that is not accepting TCP connections.
-
-**Evidence:** [Initial listener port and bind](./obs-plugin/src/ojowaPTM-audio-source.cpp#L114), [discovery response port](./obs-plugin/src/ojowaPTM-audio-source.cpp#L449), [settings update callback](./obs-plugin/src/ojowaPTM-audio-source.cpp#L674).
-
-**Recommendation:** Restart/rebind the TCP listener when the port changes, or make the setting immutable while the source is active and report that clearly.
-
-### P2 — Reconnect retry limit is reset on every attempt
-
-The reconnect scheduler increments `reconnectAttempts`, then calls `connect`. `connect` resets the counter to zero before starting the socket. Consequently, the `MAX_RECONNECT` limit may never be reached and the intended bounded retry behavior is not enforced.
-
-**Evidence:** [Counter reset in connect](./src/services/WiFiStreamService.ts#L78), [reconnect scheduler](./src/services/WiFiStreamService.ts#L152).
-
-**Recommendation:** Reset the counter only for a new user-initiated session or after a successful connection; keep retry state across scheduled attempts.
-
-### P2 — Low-latency socket writes run on the capture thread
-
-The low-latency capture loop writes directly to `OutputStream`. The separately named network thread only sleeps and checks whether the socket is closed. A slow or blocked socket can therefore stall microphone reads, adding buffering and latency or causing audio loss.
-
-**Evidence:** [Capture loop socket write](./android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java#L183), [network loop](./android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java#L223).
-
-**Recommendation:** Separate capture from network I/O using a bounded queue and explicit overflow policy, or otherwise ensure socket writes cannot block the capture loop indefinitely.
-
-### P2 — Runtime native errors stop being observed after startup
-
-The JavaScript low-latency service removes its native error listener after the fixed 3.5-second startup check. Later failures can set native `isRunning` to false and emit an error, but the service no longer listens and does not reliably update mobile connection/streaming state.
-
-**Evidence:** [Listener removal during startup check](./src/services/UltraLowLatencyStreamService.ts#L158), [native capture error handling](./android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java#L214).
-
-**Recommendation:** Keep runtime error/status reporting active for the whole stream and transition the UI to a stopped/error state when native capture or transport ends.
-
-### P2 — Audio-source selection is inconsistent in low-latency mode
-
-The UI allows source changes while streaming, but the low-latency service always configures `"mic"` on start. The UI update handler only applies changes through `AudioCaptureService`, which is the standard-mode service. Also, the `voice_recognition` mapping differs between the two native modules.
-
-**Evidence:** [UI audio-source update](./src/screens/HomeScreen.tsx#L155), [low-latency hard-coded source](./src/services/UltraLowLatencyStreamService.ts#L151), [native source mapping](./android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java#L66).
-
-**Recommendation:** Route source changes to the active capture implementation and use consistent Android source mappings. Disable unavailable controls rather than implying they apply.
-
-### P2 — Standard capture teardown does not join its worker thread
-
-`AudioMicModule.stopCapture` stops the recorder and interrupts the worker, then clears the thread reference without joining it. The capture worker also accesses shared `audioRecord` fields during cleanup. A rapid restart can overlap the old worker with a new capture and create races around recorder ownership.
-
-**Evidence:** [Capture worker and cleanup](./android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java#L112), [stop implementation](./android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java#L136).
-
-**Recommendation:** Make start/stop lifecycle serialized, join the old capture thread before creating another recorder, and keep recorder references local to the worker or otherwise safely owned.
-
-### P2 — Discovery stop/restart can race
-
-The UI manages a single subscription reference and stops discovery using a delayed timeout. The native worker uses shared `isRunning` and `socket` fields. If a scan is stopped and restarted before the old worker finishes, its cleanup can affect the new scan; overlapping UI timeouts can also remove the current subscription.
-
-**Evidence:** [UI discovery subscription and timeout](./src/screens/HomeScreen.tsx#L323), [native discovery start/stop](./android/app/src/main/java/com/ojowacam/ojowaPTM/ObsDiscoveryModule.java#L45).
-
-**Recommendation:** Give each scan a distinct lifecycle/token, close and await the old worker before starting another, and bind subscription cleanup to the scan that created it.
+| # | Legacy finding | Resolution |
+|---|---------------|------------|
+| P1 | TCP stream has no payload framing; receiver assumes packet boundaries TCP does not provide | WebSocket message boundaries replace TCP stream reads; each binary message is a complete frame |
+| P1 | Standard-mode 64-bit timestamp encoded high-then-low, mismatching receiver's little-endian reconstruction | Replaced with matching-ACK RTT using phone monotonic clock (`performance.now()`); no sender-vs-receiver clock comparison |
+| P1 | Low-latency timestamps use `SystemClock.elapsedRealtimeNanos()` vs OBS `system_clock` — incompatible clock origins | RTT measured locally from ping/audio send to matching ACK; no cross-device clock subtraction |
+| P1 | Mobile latency UI reads `state.last_latency_ms`, absent from `StreamState`; fixed estimates presented as measured | Typed `StreamMetrics` with `rttMs` and `lastAckAtMonotonicMs`; UI shows no RTT before first ACK, marks stale after 2s |
+| P1 | Standard-mode mute uses stale React state closure; UI indicates muted while PCM still sent | Mute read via `isMutedRef`; standard mode sends silence PCM (`pcm.fill(0)`) while muted |
+| P1 | Connection loss leaves standard-mode `AudioCaptureService` running; home-screen unmount doesn't stop capture | Centralized idempotent teardown invoked on stop, disconnect, capture error, startup failure, and unmount |
+| P1 | Connection-test button starts real microphone capture and transmits PCM | Test sends a silent audio test message (`Int16Array([0])`) without starting `AudioRecord`; awaits socket cleanup |
+| P2 | Wi-Fi connection timeout rejection unhandled in `toggleStream` (no `catch`) | Connection errors caught; UI shows actionable network error; resources cleaned up |
+| P2 | Reconnect retry counter reset on every `connect`; `MAX_RECONNECT` never reached | Retry counter persists across scheduled attempts; capped at 10 with 1–10 s delay; canceled on explicit stop |
+| P2 | Low-latency socket writes run on capture thread; blocked socket stalls mic reads | Separate network writer thread with bounded four-frame queue; capture loop never blocks on socket I/O |
+| P2 | Native error listener removed after 3.5s startup check; later failures unobserved | Error/status subscriptions remain active for the whole stream; failures transition UI to stopped/error |
+| P2 | Low-latency audio source hard-coded to `"mic"`; source changes don't route to active module | Source changes route to active native module; invalid sources explicitly rejected; `voice_recognition` maps to `VOICE_RECOGNITION` |
+| P2 | Standard capture teardown doesn't join worker thread; rapid restart causes recorder races | Start/stop serialized; old capture thread joined before new recorder created |
 
 ## P3 — Documentation, tests, and operational hardening
 
-- **Protocol documentation is stale.** The README's protocol omits the timestamp field and describes a TCP “message,” although TCP does not preserve message boundaries. Update it alongside the protocol implementation. See [README protocol section](./README.md#protocol).
-- **Tests do not exercise production packet code.** The Wi-Fi test contains its own header builder, so production encoding can diverge while the test remains green. Extract or expose a production encoder and test its exact bytes and parser behavior.
-- **Test command is unavailable in the current environment.** `npm test -- --runInBand` failed because `jest` was not installed or available.
-- **Type-check currently fails.** A `tsc --noEmit` run reported, among other issues, a mismatch between the Wi-Fi state callback and `handleStateChange`, a `string` versus `AudioSource` callback mismatch, and `StreamingScreen` references to `last_latency_ms` that is absent from `StreamState`.
-- **Transport is unauthenticated and unencrypted.** The plugin listens on all interfaces and accepts plain TCP audio. The README already warns to use trusted networks; treat network trust as a deployment requirement.
-- **Release signing configuration contains hard-coded credentials.** Move signing configuration to protected local/CI secrets and ensure credentials are not committed. See [Android release build configuration](./android/app/build.gradle).
+- **Protocol documentation.** README now documents the WebSocket audio contract
+  (sequence number + mono s16le PCM, ACK semantics, ports/firewall), setup order,
+  RTT vs queue age, and the unauthenticated transport warning. See
+  [README protocol section](./../README.md#websocket-protocol).
+- **Tests exercise production packet code.** `ObsProtocol.ts` encodes/decodes
+  the exact wire bytes used in production; Jest tests cover golden bytes,
+  fragmented/coalesced responses, malformed frames, duplicate/unknown ACKs, and
+  fake-clock RTT. CTest covers protocol encoding/validation, PCM conversion, and
+  jitter-buffer behavior.
+- **Test command is available.** `jest` is a devDependency; `npm test -- --runInBand`
+  runs the mobile test suite successfully.
+- **Type-check passes.** `tsc --noEmit` completes without errors. `StreamState`
+  uses typed `StreamMetrics`; `updateAudioSource` takes `AudioSource`.
+- **Transport is unauthenticated and unencrypted.** The plugin listens on all
+  interfaces and accepts plain `ws://` audio. The README already warns to use
+  trusted networks; treat network trust as a deployment requirement.
+- **Release signing configuration.** Credentials are not committed; protected CI
+  secrets (`ANDROID_RELEASE_KEYSTORE_BASE64`, `WINDOWS_SIGNING_CERT`, etc.) are
+  used. Debug builds work without release signing secrets.
 
 ## Recommended remediation order
 
-1. Define and implement robust TCP framing; add production-code protocol tests.
-2. Fix timestamp encoding and choose a valid cross-device latency measurement strategy.
-3. Correct OBS channel conversion and provide a real latency data path to the mobile UI.
-4. Fix standard-mode mute and centralize stream teardown for disconnect/error/stop.
-5. Correct first-time setup order and make port changes restart or safely reconfigure the listener.
-6. Repair reconnect/error handling, low-latency I/O isolation, audio-source selection, and discovery lifecycle.
-7. Update the README, restore a runnable test setup, and resolve TypeScript/build errors before release.
+The following items remain outstanding before release:
+
+1. [ ] **Live device testing** — Run a phone-to-OBS session to confirm
+   connection, audio rendering, RTT display, and reconnect behavior
+   end-to-end.
+2. [ ] **First-time setup order** — Make the OBS-source-first order explicit in
+   the README, or start the listener independently of a source instance.
+3. [ ] **OBS channel conversion live validation** — Verify mono input produces
+   correct audio in mono and stereo OBS configurations.
+4. [ ] **Repository-history cleanup** — Remove old signing material from Git
+   history and rotate any exposed remote secrets.
+
+Previously listed items 1–4 (TCP framing, timestamps, mute, teardown) are
+resolved by the WebSocket migration and are tracked as legacy findings above.
 
 ## Detailed implementation task plan
 
@@ -256,7 +241,7 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 0.1 — Specify protocol v1
 
-**Files:** [src/types.ts](./src/types.ts), [WiFiStreamService.ts](./src/services/WiFiStreamService.ts), [UltraLowLatencyAudioModule.java](./android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java), [ojowaPTM-audio-source.cpp](./obs-plugin/src/ojowaPTM-audio-source.cpp), [README.md](./README.md).
+**Files:** [src/types.ts](./../src/types.ts), [WebSocketStreamService.ts](./../src/services/WebSocketStreamService.ts), [ObsProtocol.ts](./../src/services/ObsProtocol.ts), [UltraLowLatencyAudioModule.java](./../android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java), [ojowaPTM-audio-source.cpp](./../obs-plugin/src/ojowaPTM-audio-source.cpp), [README.md](./../README.md).
 
 **Implementation:**
 
@@ -283,7 +268,7 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 1.1 — Implement a framed TCP decoder
 
-**Files:** [ojowaPTM-audio-source.cpp](./obs-plugin/src/ojowaPTM-audio-source.cpp), optionally a dedicated protocol header/source under `obs-plugin/src`.
+**Files:** [ojowaPTM-audio-source.cpp](./../obs-plugin/src/ojowaPTM-audio-source.cpp), optionally a dedicated protocol header/source under `obs-plugin/src`.
 
 **Implementation:**
 
@@ -308,7 +293,7 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 1.2 — Correct OBS audio conversion
 
-**Files:** [ojowaPTM-audio-source.cpp](./obs-plugin/src/ojowaPTM-audio-source.cpp).
+**Files:** [ojowaPTM-audio-source.cpp](./../obs-plugin/src/ojowaPTM-audio-source.cpp).
 
 **Implementation:**
 
@@ -331,31 +316,31 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 1.3 — Make listener lifecycle and port configuration truthful
 
-**Files:** [ojowaPTM-audio-source.cpp](./obs-plugin/src/ojowaPTM-audio-source.cpp), [README.md](./README.md).
+**Files:** [ojowaPTM-audio-source.cpp](./../obs-plugin/src/ojowaPTM-audio-source.cpp), [README.md](./../README.md).
 
 **Implementation:**
 
-- Choose and implement one lifecycle: either start networking when the plugin loads, or retain per-source listeners and document that the OBS source must be added before scanning/connecting.
-- Ensure TCP and discovery listeners refer to the same active port.
+- Choose and implement one lifecycle: either start networking when the plugin loads, or retain per-source listeners and document that the OBS source must be added before connecting.
+- Ensure the listener refers to the active port.
 - When a configured port changes, stop and rebind the listener safely before advertising the new port; alternatively disable the setting while active and communicate that it requires source restart.
 - Publish connection status, connected peer, queue/drop metrics, and listener errors in OBS properties without racing settings updates.
-- Ensure destruction terminates both listeners and their workers even when a client is connected.
+- Ensure destruction terminates the listener and its workers even when a client is connected.
 
 **Acceptance criteria:**
 
-- On a clean install, following the documented order results in a successful discovery and TCP connection.
-- Changing the configured port either takes effect immediately and is discoverable, or is explicitly blocked until restart.
+- On a clean install, following the documented order results in a successful TCP connection.
+- Changing the configured port either takes effect immediately and is connectable, or is explicitly blocked until restart.
 - OBS shows the actual listener state and port, not merely the requested setting.
 
 **Depends on:** Task 1.1.
 
-**Status:** Implemented using the per-source listener lifecycle. The active port is rebound and reported, discovery advertises the bound port, and README documents the required setup order. Runtime rebind/discovery behavior remains unverified against OBS and a phone.
+**Status:** Implemented using the per-source listener lifecycle. The active port is rebound and reported, and README documents the required setup order. Runtime rebind behavior remains unverified against OBS and a phone.
 
 ### Phase 2 — Update both mobile senders to protocol v1
 
 #### Task 2.1 — Standard React Native TCP sender
 
-**Files:** [WiFiStreamService.ts](./src/services/WiFiStreamService.ts), [AudioCaptureService.ts](./src/services/AudioCaptureService.ts), [WiFiStreamService.test.ts](./src/services/__tests__/WiFiStreamService.test.ts).
+**Files:** [WebSocketStreamService.ts](./../src/services/WebSocketStreamService.ts), [AudioCaptureService.ts](./../src/services/AudioCaptureService.ts), [WebSocketStreamService.test.ts](./../src/services/__tests__/WebSocketStreamService.test.ts).
 
 **Implementation:**
 
@@ -378,7 +363,7 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 2.2 — Native low-latency sender and connection test
 
-**Files:** [UltraLowLatencyAudioModule.java](./android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java), [UltraLowLatencyStreamService.ts](./src/services/UltraLowLatencyStreamService.ts).
+**Files:** [UltraLowLatencyAudioModule.java](./../android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java), [UltraLowLatencyStreamService.ts](./../src/services/UltraLowLatencyStreamService.ts).
 
 **Implementation:**
 
@@ -405,7 +390,7 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 3.1 — Centralize lifecycle and teardown
 
-**Files:** [HomeScreen.tsx](./src/screens/HomeScreen.tsx), [AudioCaptureService.ts](./src/services/AudioCaptureService.ts), [WiFiStreamService.ts](./src/services/WiFiStreamService.ts), [UltraLowLatencyStreamService.ts](./src/services/UltraLowLatencyStreamService.ts), [AudioMicModule.java](./android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java).
+**Files:** [HomeScreen.tsx](./../src/screens/HomeScreen.tsx), [AudioCaptureService.ts](./../src/services/AudioCaptureService.ts), [WebSocketStreamService.ts](./../src/services/WebSocketStreamService.ts), [UltraLowLatencyStreamService.ts](./../src/services/UltraLowLatencyStreamService.ts), [AudioMicModule.java](./../android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java).
 
 **Implementation:**
 
@@ -429,7 +414,7 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 3.2 — Fix mute, audio source, and stream-screen controls
 
-**Files:** [HomeScreen.tsx](./src/screens/HomeScreen.tsx), [StreamingScreen.tsx](./src/screens/StreamingScreen.tsx), [AudioCaptureService.ts](./src/services/AudioCaptureService.ts), [UltraLowLatencyStreamService.ts](./src/services/UltraLowLatencyStreamService.ts), both native audio modules.
+**Files:** [HomeScreen.tsx](./../src/screens/HomeScreen.tsx), [StreamingScreen.tsx](./../src/screens/StreamingScreen.tsx), [AudioCaptureService.ts](./../src/services/AudioCaptureService.ts), [UltraLowLatencyStreamService.ts](./../src/services/UltraLowLatencyStreamService.ts), both native audio modules.
 
 **Implementation:**
 
@@ -451,7 +436,7 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 3.3 — Implement honest latency and connection UI
 
-**Files:** [types.ts](./src/types.ts), [HomeScreen.tsx](./src/screens/HomeScreen.tsx), [StreamingScreen.tsx](./src/screens/StreamingScreen.tsx), [UltraLowLatencyStreamService.ts](./src/services/UltraLowLatencyStreamService.ts), [WiFiStreamService.ts](./src/services/WiFiStreamService.ts).
+**Files:** [types.ts](./../src/types.ts), [HomeScreen.tsx](./../src/screens/HomeScreen.tsx), [StreamingScreen.tsx](./../src/screens/StreamingScreen.tsx), [UltraLowLatencyStreamService.ts](./../src/services/UltraLowLatencyStreamService.ts), [WebSocketStreamService.ts](./../src/services/WebSocketStreamService.ts).
 
 **Implementation:**
 
@@ -472,38 +457,18 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 **Status:** Implemented. Both modes feed typed matching-ACK RTT and monotonic last-ACK time; UI updates are throttled and RTT becomes visibly stale after two seconds. Unit/build checks pass; live RTT freshness against OBS has not been exercised.
 
-### Phase 4 — Repair discovery, retry, and configuration behavior
+### Phase 4 — Retry and configuration behavior
 
-#### Task 4.1 — Make discovery scan lifecycle single-owner
+#### Task 4.1 — Correct reconnect and port reconfiguration
 
-**Files:** [HomeScreen.tsx](./src/screens/HomeScreen.tsx), [ObsDiscoveryModule.java](./android/app/src/main/java/com/ojowacam/ojowaPTM/ObsDiscoveryModule.java), [ojowaPTM-audio-source.cpp](./obs-plugin/src/ojowaPTM-audio-source.cpp).
-
-**Implementation:**
-
-- Associate each scan with one native worker and one JS subscription. Stop and join/finish the prior worker before starting another.
-- Avoid shared old-worker cleanup mutating a newer scan's socket or running flag.
-- Cancel the exact timeout/subscription created by a scan when it ends or the screen unmounts.
-- Validate discovered port range and response format; report no listener/firewall outcomes distinctly from malformed response.
-
-**Acceptance criteria:**
-
-- Rapid repeated scan/start/stop actions neither leak subscriptions nor suppress results from a newer scan.
-- Scan completion, cancellation, and unmount all leave the discovery socket closed.
-
-**Depends on:** Task 1.3.
-
-**Status:** Implemented. Native scans are single-owner and ID-scoped; JS subscriptions/timeouts are per-scan and canceled on completion, explicit cancel, replacement, or unmount. Response port and format validation distinguish malformed replies from no listener/firewall responses. Android compilation passes; live UDP integration remains outstanding.
-
-#### Task 4.2 — Correct reconnect and port reconfiguration
-
-**Files:** [WiFiStreamService.ts](./src/services/WiFiStreamService.ts), [HomeScreen.tsx](./src/screens/HomeScreen.tsx), [ojowaPTM-audio-source.cpp](./obs-plugin/src/ojowaPTM-audio-source.cpp).
+**Files:** [WebSocketStreamService.ts](./../src/services/WebSocketStreamService.ts), [HomeScreen.tsx](./../src/screens/HomeScreen.tsx), [ojowaPTM-audio-source.cpp](./../obs-plugin/src/ojowaPTM-audio-source.cpp).
 
 **Implementation:**
 
 - Separate a user-initiated connection attempt from a scheduled retry so retries do not reset their own counter.
 - Define a capped retry/backoff policy, cancellation on explicit stop, and UI states for reconnecting/exhausted.
 - Ensure reconnect callbacks cannot update state for an obsolete socket/session; associate callbacks with a connection generation or socket identity.
-- Make port updates rebind safely or require a source restart, and keep discovery response port equal to the actual bound TCP port.
+- Make port updates rebind safely or require a source restart.
 
 **Acceptance criteria:**
 
@@ -513,13 +478,13 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 **Depends on:** Tasks 1.3 and 3.1.
 
-**Status:** Implemented. Retry counters persist across scheduled retries and successful reconnects, use a 10-retry cap with a 10-second delay cap, and are canceled on disconnect. Session/socket identity suppresses stale callbacks. UI exposes retry progress and cancel/stop. Plugin live rebind/actual-bound-port discovery behavior was verified by code inspection; no live OBS port-change test was run.
+**Status:** Implemented. Retry counters persist across scheduled retries and successful reconnects, use a 10-retry cap with a 10-second delay cap, and are canceled on disconnect. Session/socket identity suppresses stale callbacks. UI exposes retry progress and cancel/stop. Plugin live rebind behavior was verified by code inspection; no live OBS port-change test was run.
 
 ### Phase 5 — Tests, build gates, documentation, and release
 
 #### Task 5.1 — Establish runnable project checks
 
-**Files:** [package.json](./package.json), [package-lock.json](./package-lock.json), [jest.config.js](./jest.config.js), [tsconfig.json](./tsconfig.json), existing service tests.
+**Files:** [package.json](./../package.json), [package-lock.json](./../package-lock.json), [jest.config.js](./../jest.config.js), [tsconfig.json](./../tsconfig.json), existing service tests.
 
 **Implementation:**
 
@@ -542,28 +507,28 @@ The following phased plan tracks implementation status. It assumes a **coordinat
 
 #### Task 5.2 — Update operating and protocol documentation
 
-**Files:** [README.md](./README.md), [MOBILE_OBS_END_TO_END_AUDIT.md](./MOBILE_OBS_END_TO_END_AUDIT.md).
+**Files:** [README.md](../README.md), [mobile-obs-end-to-end-audit.md](./mobile-obs-end-to-end-audit.md).
 
 **Implementation:**
 
 - Replace the old protocol description with the final versioned header/frame-type specification and examples.
-- Correct the first-time setup order and explain when the OBS listener/discovery service is active.
+- Correct the first-time setup order and explain when the OBS listener is active.
 - Document which metric the UI reports (RTT versus receiver queue age), supported sample formats, port changes, and expected firewall/network setup.
 - Remove unsubstantiated fixed latency promises unless backed by reproducible measurements on named test configurations.
 - Preserve the security note that transport is unauthenticated/unencrypted until a separate secure transport design is implemented.
 
 **Acceptance criteria:**
 
-- A new user can install the plugin, create/configure the source, discover/connect from the phone, and stop streaming by following the README alone.
+- A new user can install the plugin, create/configure the source, connect from the phone, and stop streaming by following the README alone.
 - The README protocol matches golden-byte tests and production code.
 
-**Status:** Implemented. README now documents setup order, active OBS listeners/discovery, protocol-v1 framing, ACK/RTT semantics, queue behavior, ports/firewall, the unauthenticated transport warning, test commands, and release-signing setup.
+**Status:** Implemented. README now documents setup order, active OBS listeners, protocol-v1 framing, ACK/RTT semantics, queue behavior, ports/firewall, the unauthenticated transport warning, test commands, and release-signing setup.
 
 **Depends on:** Tasks 0.1, 1.3, and 3.3.
 
 #### Task 5.3 — Remove release signing secrets from source configuration
 
-**Files:** [android/app/build.gradle](./android/app/build.gradle), [project ignore/config files](./.gitignore).
+**Files:** [android/app/build.gradle](./../android/app/build.gradle), [project ignore/config files](./../.gitignore).
 
 **Implementation:**
 
@@ -590,9 +555,9 @@ the AAB.
 ## Cross-phase definition of done
 
 - Both mobile modes and the OBS plugin use the same versioned, framed protocol.
-- A fresh installation can discover/connect in the documented order, and a test connection does not capture audio.
+- A fresh installation can connect in the documented order, and a test connection does not capture audio.
 - Standard and low-latency mute, stop, disconnect, reconnect, and error flows leave no microphone capture or worker running unexpectedly.
 - OBS receives correctly converted audio in supported channel layouts.
 - Latency is an explicitly named, measured metric; it is not inferred from `Date.now()` or mismatched clocks.
-- Unit/integration tests cover framing, timestamps/RTT, channel conversion, lifecycle, retries, discovery, and port changes.
+- Unit/integration tests cover framing, timestamps/RTT, channel conversion, lifecycle, retries, and port changes.
 - TypeScript, Android compilation, plugin build, and the documented tests all pass from a clean build.

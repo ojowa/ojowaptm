@@ -17,8 +17,6 @@ import {
   StatusBar,
   Platform,
   PermissionsAndroid,
-  NativeModules,
-  NativeEventEmitter,
 } from 'react-native';
 import { AudioCaptureService } from '../services/AudioCaptureService';
 import { monotonicNowMs } from '../services/ObsProtocol';
@@ -34,18 +32,21 @@ import type {
   AudioSource,
   ObsConnection,
   StreamState,
-  ObsServerInfo,
   StreamErrorType,
   StreamMetrics,
 } from '../types';
-import { DEFAULT_AUDIO_CONFIG, DEFAULT_OBS_PORT, DEFAULT_DISCOVERY_PORT, AUDIO_SOURCE_OPTIONS } from '../types';
+import { DEFAULT_AUDIO_CONFIG, DEFAULT_OBS_PORT, AUDIO_SOURCE_OPTIONS } from '../types';
 import { baseStyles, buttonVariantStyles, statusBadgeStyles } from '../styles/common';
 
-const DISCOVERY_TIMEOUT_MS = 4000;
-const DISCOVERY_CLIENT_TIMEOUT_MS = DISCOVERY_TIMEOUT_MS + 2000;
 const METRICS_UI_INTERVAL_MS = 250;
 
-const EMPTY_METRICS: StreamMetrics = { rttMs: null, lastAckAtMonotonicMs: null };
+const EMPTY_METRICS: StreamMetrics = {
+  rttMs: null,
+  lastAckAtMonotonicMs: null,
+  phoneDroppedPackets: null,
+  phoneQueuedPackets: null,
+  pendingAcknowledgements: null,
+};
 
 type StreamStopReason = {
   message: string;
@@ -63,29 +64,10 @@ type TransportState = {
   reconnecting?: boolean;
   retryAttempt?: number | null;
   retryLimit?: number;
+  phoneDroppedPackets?: number;
+  phoneQueuedPackets?: number;
+  pendingAcknowledgements?: number;
 };
-
-type DiscoveryResult = {
-  scanId: number;
-  foundCount: number;
-  malformedCount: number;
-  error: string | null;
-};
-
-type DiscoverySession = {
-  id: number;
-  timeout: ReturnType<typeof setTimeout> | null;
-  subscriptions: Array<{ remove(): void }>;
-};
-
-const { ObsDiscovery } = NativeModules as {
-  ObsDiscovery?: {
-    startDiscovery(scanId: number): void;
-    stopDiscovery(scanId: number): void;
-  }
-};
-
-const discoveryEmitter = ObsDiscovery ? new NativeEventEmitter(ObsDiscovery as any) : null;
 
 const useKeepAwake = (enabled: boolean) => {
   const wakeLockRef = useRef<any>(null);
@@ -164,10 +146,6 @@ export default function HomeScreen() {
   const [audioSource, setAudioSource] = useState<AudioSource>('mic');
   const [ultraLowLatency, setUltraLowLatency] = useState<boolean>(false);
   const [isTestingConnection, setIsTestingConnection] = useState(false);
-  const [discoveredServers, setDiscoveredServers] = useState<ObsServerInfo[]>([]);
-  const [isDiscovering, setIsDiscovering] = useState(false);
-  const discoverySessionRef = useRef<DiscoverySession | null>(null);
-  const nextDiscoveryScanIdRef = useRef(0);
   const mountedRef = useRef(true);
   const operationRef = useRef(0);
   const stopPromiseRef = useRef<Promise<void> | null>(null);
@@ -184,7 +162,11 @@ export default function HomeScreen() {
   }, []);
 
   const updateMetrics = useCallback((rttMs: number, operation: number) => {
-    metricsRef.current = { rttMs, lastAckAtMonotonicMs: monotonicNowMs() };
+    metricsRef.current = {
+      ...metricsRef.current,
+      rttMs,
+      lastAckAtMonotonicMs: monotonicNowMs(),
+    };
     const now = monotonicNowMs();
     const elapsed = now - lastMetricsRenderAtRef.current;
     const flush = () => {
@@ -364,18 +346,45 @@ export default function HomeScreen() {
       reconnecting,
       retryAttempt,
       retryLimit,
+      phoneDroppedPackets,
+      phoneQueuedPackets,
+      pendingAcknowledgements,
     }: TransportState, operation: number) => {
       if (!mountedRef.current || operationRef.current !== operation) return;
+      if (
+        typeof phoneDroppedPackets === 'number' ||
+        typeof phoneQueuedPackets === 'number' ||
+        typeof pendingAcknowledgements === 'number'
+      ) {
+        metricsRef.current = {
+          ...metricsRef.current,
+          phoneDroppedPackets: typeof phoneDroppedPackets === 'number'
+            ? phoneDroppedPackets
+            : metricsRef.current.phoneDroppedPackets,
+          phoneQueuedPackets: typeof phoneQueuedPackets === 'number'
+            ? phoneQueuedPackets
+            : metricsRef.current.phoneQueuedPackets,
+          pendingAcknowledgements: typeof pendingAcknowledgements === 'number'
+            ? pendingAcknowledgements
+            : metricsRef.current.pendingAcknowledgements,
+        };
+      }
       if (!connected) {
         if (reconnecting) {
-          clearMetrics();
+          if (metricsTimerRef.current) clearTimeout(metricsTimerRef.current);
+          metricsTimerRef.current = null;
+          metricsRef.current = {
+            ...metricsRef.current,
+            rttMs: null,
+            lastAckAtMonotonicMs: null,
+          };
           setState((prev) => ({
             ...prev,
             isConnected: false,
             isReconnecting: true,
             retryAttempt: retryAttempt ?? prev.retryAttempt,
             retryLimit: retryLimit ?? prev.retryLimit,
-            metrics: EMPTY_METRICS,
+            metrics: metricsRef.current,
             error,
             errorType: errorType ?? null,
             nativeError: nativeError ?? null,
@@ -397,6 +406,7 @@ export default function HomeScreen() {
         isReconnecting: false,
         retryAttempt: null,
         retryLimit: retryLimit ?? prev.retryLimit,
+        metrics: metricsRef.current,
         error,
         errorType: errorType ?? null,
         nativeError: nativeError ?? null,
@@ -525,55 +535,6 @@ export default function HomeScreen() {
     }
   };
 
-  const cancelDiscovery = useCallback((scanId?: number) => {
-    const scan = discoverySessionRef.current;
-    if (!scan || (scanId !== undefined && scan.id !== scanId)) return;
-
-    discoverySessionRef.current = null;
-    if (scan.timeout !== null) clearTimeout(scan.timeout);
-    scan.subscriptions.forEach((subscription) => subscription.remove());
-    if (ObsDiscovery) {
-      try {
-        ObsDiscovery.stopDiscovery(scan.id);
-      } catch (error) {
-        Logger.error('Could not cancel OBS discovery scan:', error);
-      }
-    }
-    if (mountedRef.current) setIsDiscovering(false);
-  }, []);
-
-  const finishDiscovery = useCallback((result: DiscoveryResult) => {
-    const scan = discoverySessionRef.current;
-    if (!scan || scan.id !== result.scanId) return;
-
-    discoverySessionRef.current = null;
-    if (scan.timeout !== null) clearTimeout(scan.timeout);
-    scan.subscriptions.forEach((subscription) => subscription.remove());
-    if (ObsDiscovery) {
-      try {
-        ObsDiscovery.stopDiscovery(scan.id);
-      } catch (error) {
-        Logger.error('Could not finalize OBS discovery scan:', error);
-      }
-    }
-    if (mountedRef.current) setIsDiscovering(false);
-    if (!mountedRef.current) return;
-
-    if (result.error) {
-      Alert.alert('OBS Discovery Failed', result.error);
-    } else if (result.foundCount === 0 && result.malformedCount > 0) {
-      Alert.alert(
-        'Invalid OBS Discovery Response',
-        'A response was received but its format or WebSocket port was invalid. Update or reconfigure the ojowaPTM OBS plugin.'
-      );
-    } else if (result.foundCount === 0) {
-      Alert.alert(
-        'No OBS Server Found',
-        'No listener responded. Add the ojowaPTM source in OBS, confirm both devices are on the same network, and allow UDP discovery and the configured WebSocket port through the firewall.'
-      );
-    }
-  }, []);
-
   useEffect(() => {
     (async () => {
       try {
@@ -590,25 +551,8 @@ export default function HomeScreen() {
     return () => {
       mountedRef.current = false;
       void stopStream();
-      cancelDiscovery();
     };
-  }, [cancelDiscovery, stopStream]);
-
-  useEffect(() => {
-    if (
-      discoveredServers.length === 1 &&
-      connection.host === '' &&
-      state.lastConnectedIP === null
-    ) {
-      const server = discoveredServers[0];
-      setConnection((prev) => ({ ...prev, host: server.ip, port: server.port }));
-      Alert.alert(
-        'OBS Found',
-        `Found OBS at ${server.ip}:${server.port}.\nTap START STREAMING to begin.`,
-        [{ text: 'OK' }]
-      );
-    }
-  }, [discoveredServers, connection.host, state.lastConnectedIP]);
+  }, [stopStream]);
 
   const testConnection = async () => {
     if (isTestingConnection || state.isConnecting || state.isStopping) return;
@@ -632,103 +576,6 @@ export default function HomeScreen() {
       }
     }
   };
-
-  const discoverObsServers = useCallback(() => {
-    if (!ObsDiscovery || !discoveryEmitter) {
-      Alert.alert('OBS Discovery Unavailable', 'The native discovery service is not available.');
-      return;
-    }
-
-    if (discoverySessionRef.current) {
-      cancelDiscovery(discoverySessionRef.current.id);
-    }
-    const scanId = ++nextDiscoveryScanIdRef.current;
-    const scan: DiscoverySession = { id: scanId, timeout: null, subscriptions: [] };
-    discoverySessionRef.current = scan;
-    setIsDiscovering(true);
-    setDiscoveredServers([]);
-
-    scan.subscriptions.push(discoveryEmitter.addListener('onObsDiscovered', (event: {
-      scanId?: number;
-      ip: string;
-      port: number;
-      deviceName: string;
-    }) => {
-      if (event?.scanId !== scanId) return;
-      if (
-        typeof event.ip !== 'string' ||
-        !isValidIpv4Address(event.ip) ||
-        !Number.isInteger(event.port) ||
-        event.port < 1024 ||
-        event.port > 65535 ||
-        typeof event.deviceName !== 'string' ||
-        event.deviceName.trim().length === 0
-      ) {
-        finishDiscovery({
-          scanId,
-          foundCount: 0,
-          malformedCount: 1,
-          error: null,
-        });
-        return;
-      }
-      setDiscoveredServers((prev) => {
-        if (prev.some((s) => s.ip === event.ip && s.port === event.port)) {
-          return prev;
-        }
-        return [...prev, { ip: event.ip, port: event.port, deviceName: event.deviceName }];
-      });
-    }));
-    scan.subscriptions.push(
-      discoveryEmitter.addListener('onObsDiscoveryComplete', (event: DiscoveryResult) => {
-        if (event?.scanId !== scanId) return;
-        if (
-          !Number.isInteger(event.foundCount) ||
-          event.foundCount < 0 ||
-          !Number.isInteger(event.malformedCount) ||
-          event.malformedCount < 0 ||
-          (event.error !== null && typeof event.error !== 'string')
-        ) {
-          finishDiscovery({
-            scanId,
-            foundCount: 0,
-            malformedCount: 1,
-            error: null,
-          });
-          return;
-        }
-        finishDiscovery(event);
-      })
-    );
-    scan.timeout = setTimeout(() => {
-      finishDiscovery({
-        scanId,
-        foundCount: 0,
-        malformedCount: 0,
-        error: 'Discovery timed out before the native scan completed. Check Wi-Fi and local-network access.',
-      });
-    }, DISCOVERY_CLIENT_TIMEOUT_MS);
-
-    try {
-      ObsDiscovery.startDiscovery(scanId);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      finishDiscovery({
-        scanId,
-        foundCount: 0,
-        malformedCount: 0,
-        error: message,
-      });
-    }
-  }, [cancelDiscovery, finishDiscovery]);
-
-  const handleDiscoverPress = useCallback(() => {
-    if (discoverySessionRef.current) {
-      cancelDiscovery(discoverySessionRef.current.id);
-    } else {
-      discoverObsServers();
-    }
-  }, [cancelDiscovery, discoverObsServers]);
 
   useKeepAwake(state.isStreaming);
 
@@ -784,32 +631,6 @@ export default function HomeScreen() {
       </View>
 
       <View style={styles.card}>
-        <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>OBS PC (WiFi)</Text>
-          <TouchableOpacity style={styles.discoverButton} onPress={handleDiscoverPress}>
-            <Text style={styles.discoverButtonText}>{isDiscovering ? 'Cancel scan' : 'Scan for OBS'}</Text>
-          </TouchableOpacity>
-        </View>
-        {isDiscovering && <ActivityIndicator size="small" color="#0a84ff" style={styles.smallSpinner} />}
-        {discoveredServers.length > 0 && (
-          <View style={styles.discoveredList}>
-            <Text style={styles.discoveredTitle}>Discovered OBS Servers</Text>
-            {discoveredServers.map((server, index) => (
-              <TouchableOpacity
-                key={index}
-                style={styles.discoveredItem}
-                onPress={() => setConnection(prev => ({ ...prev, host: server.ip, port: server.port }))}
-                disabled={state.isConnecting || state.isStopping}
-              >
-                <View style={styles.discoveredItemInfo}>
-                  <Text style={styles.discoveredItemIp}>{server.ip}:{server.port}</Text>
-                  <Text style={styles.discoveredItemName}>{server.deviceName || 'OBS Studio'}</Text>
-                </View>
-                <Text style={styles.discoveredItemArrow}>▶</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-        )}
         <View style={styles.inputs}>
           <TextInput
             style={styles.input}
@@ -1016,17 +837,6 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 1,
   },
-  discoverButton: {
-    backgroundColor: '#0a84ff',
-    borderRadius: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-  },
-  discoverButtonText: {
-    color: '#fff',
-    fontSize: 13,
-    fontWeight: '600',
-  },
   smallSpinner: {
     marginTop: 8,
   },
@@ -1157,48 +967,4 @@ const styles = StyleSheet.create({
     color: '#8e93a0',
     fontSize: 11,
     marginBottom: 2,
-  },
-  discoveredList: {
-    marginTop: 12,
-    padding: 12,
-    backgroundColor: '#161b22',
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#30363d',
-  },
-  discoveredTitle: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#8e93a0',
-    marginBottom: 8,
-  },
-  discoveredItem: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 12,
-    backgroundColor: '#0d1117',
-    borderRadius: 8,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: '#30363d',
-  },
-  discoveredItemInfo: {
-    flex: 1,
-  },
-  discoveredItemIp: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#0a84ff',
-    fontFamily: 'monospace',
-  },
-  discoveredItemName: {
-    fontSize: 12,
-    color: '#8e93a0',
-    marginTop: 2,
-  },
-  discoveredItemArrow: {
-    color: '#8e93a0',
-    fontSize: 16,
-  },
-});
+  });

@@ -129,7 +129,7 @@ export default function StreamingScreen({
 
       <View style={styles.meterCard}>
         <View style={styles.meterHeader}>
-          <Text style={styles.sectionTitle}>OBS round-trip time</Text>
+          <Text style={styles.sectionTitle}>Transport ACK RTT</Text>
           <Text style={styles.levelText}>
             {rttMs === null ? '—' : `${rttMs.toFixed(1)} ms${hasFreshRtt ? '' : ' · stale'}`}
           </Text>
@@ -146,8 +146,29 @@ export default function StreamingScreen({
           {lastAckAgeMs === null
             ? 'Waiting for the first OBS acknowledgement.'
             : hasFreshRtt
-              ? `Measured from a sent frame to its matching OBS acknowledgement; last ACK ${Math.round(lastAckAgeMs)} ms ago.`
+              ? `Time from sending a packet to its ACK; it does not measure playback. Last ACK ${Math.round(lastAckAgeMs)} ms ago.`
               : `No OBS acknowledgement for ${Math.round(lastAckAgeMs)} ms. RTT is stale.`}
+        </Text>
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Phone transport diagnostics</Text>
+        <View style={styles.infoRow}>
+          <Text style={styles.infoLabel}>Queued packets</Text>
+          <Text style={styles.infoValue}>{state.metrics.phoneQueuedPackets ?? '—'}</Text>
+        </View>
+        <View style={styles.infoRow}>
+          <Text style={styles.infoLabel}>Pending ACKs</Text>
+          <Text style={styles.infoValue}>{state.metrics.pendingAcknowledgements ?? '—'}</Text>
+        </View>
+        <View style={styles.infoRow}>
+          <Text style={styles.infoLabel}>Dropped packets</Text>
+          <Text style={styles.infoValue}>{state.metrics.phoneDroppedPackets ?? '—'}</Text>
+        </View>
+        <Text style={styles.helpText}>
+          {ultraLowLatency
+            ? 'OBS receive queue depth and dropped packets are shown in the plugin source properties.'
+            : 'Phone queue metrics require Ultra-Low Latency mode. OBS queue depth and drops are shown in the plugin source properties.'}
         </Text>
       </View>
 
