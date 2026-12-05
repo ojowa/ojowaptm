@@ -24,7 +24,7 @@ Connecting starts microphone capture and audio transmission immediately.
 ## WebSocket Audio Contract
 
 Every client audio message is a WebSocket **binary** message. Message boundaries
-are significant; no stream parser or length prefix is used.
+are significant; no byte-stream parser or length prefix is used.
 
 | Offset | Size | Field |
 |---:|---:|---|
@@ -76,7 +76,7 @@ properties; the app can use the manually configured port.
 
 | Path | Responsibility |
 |---|---|
-| `src/services/UltraLowLatencyStreamService.ts` | Mobile native capture lifecycle, reconnects, connection test, and transport metrics |
+| `src/services/UltraLowLatencyAudioService.ts` | Mobile native capture lifecycle, reconnects, connection test, and transport metrics |
 | `android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java` | Native AudioRecord, reconnecting OkHttp transport, and packet metrics |
 | `src/services/ObsProtocol.ts` | Shared TypeScript message encoding and ACK tracking |
 | `obs-plugin/include/ojowaptm/protocol.hpp` | C++ message validation and ACK encoding |

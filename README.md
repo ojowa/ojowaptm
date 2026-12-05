@@ -170,7 +170,7 @@ at 48 kHz mono s16le; OBS output must be 48 kHz.
 - `src/screens/HomeScreen.tsx` — Main UI: connect, mute, level meter
 - `src/screens/ConnectedScreen.tsx` — Connected screen: RTT, meters, disconnect/mute
 - `src/services/ObsProtocol.ts` — Shared message encoding and ACK tracking
-- `src/services/UltraLowLatencyStreamService.ts` — Transport facade: connect, reconnects, connection test, transport metrics
+- `src/services/UltraLowLatencyAudioService.ts` — Transport facade: connect, reconnects, connection test, transport metrics
 - `src/types.ts` — Shared types & constants
 - `android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java` — Native AudioRecord capture + OkHttp WebSocket
 - `obs-plugin/` — OBS plugin source, headers, tests, build, deployment scripts, documentation, and MSI definition

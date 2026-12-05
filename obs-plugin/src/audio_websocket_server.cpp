@@ -338,7 +338,7 @@ bool AudioWebSocketServer::run(
                 for (auto &[id, handle] : timed_out) {
                     websocketpp::lib::error_code close_error;
                     server.close(handle, websocketpp::close::status::going_away,
-                                 "Audio stream timed out", close_error);
+                                 "Audio connection timed out", close_error);
                 }
 
                 if (now - last_metrics_update >= std::chrono::seconds(1)) {

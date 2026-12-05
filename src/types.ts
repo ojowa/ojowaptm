@@ -13,9 +13,9 @@ export interface AudioConfig {
   audioSource: AudioSource;
 }
 
-export type StreamErrorType = 'network' | 'audio' | 'config' | 'unknown';
+export type ConnectionErrorType = 'network' | 'audio' | 'config' | 'unknown';
 
-export interface StreamMetrics {
+export interface ConnectionMetrics {
   rttMs: number | null;
   lastAckAtMonotonicMs: number | null;
   phoneDroppedPackets: number | null;
@@ -23,7 +23,7 @@ export interface StreamMetrics {
   pendingAcknowledgements: number | null;
 }
 
-export interface StreamState {
+export interface ConnectionState {
   isConnected: boolean;
   isActive: boolean;
   isConnecting: boolean;
@@ -34,12 +34,12 @@ export interface StreamState {
   isMuted: boolean;
   level: number;           // 0..1 RMS
   error: string | null;
-  errorType: StreamErrorType | null;
+  errorType: ConnectionErrorType | null;
   nativeError: string | null;
   obshost: string | null;
   obsport: number | null;
   lastConnectedIP: string | null;
-  metrics: StreamMetrics;
+  metrics: ConnectionMetrics;
 }
 
 export interface ObsConnection {

@@ -2,7 +2,7 @@
 
 This document is the complete API reference for the ojowaPTM TypeScript/JavaScript
 source code. It covers the shared types, protocol encoder/decoder, the
-ultra-low-latency stream service (the app's sole audio transport), screens,
+ultra-low-latency audio service (the app's sole audio transport), screens,
 utility logger, and design tokens.
 
 ---
@@ -11,7 +11,7 @@ utility logger, and design tokens.
 
 1. [Shared Types (`src/types.ts`)](#shared-types-src-typests)
 2. [Protocol (`src/services/ObsProtocol.ts`)](#protocol-src-services-obsp protocolts)
-3. [Ultra-Low-Latency Stream Service (`src/services/UltraLowLatencyStreamService.ts`)](#ultra-low-latency-stream-service)
+3. [Ultra-Low-Latency Audio Service (`src/services/UltraLowLatencyAudioService.ts`)](#ultra-low-latency-audio-service)
 4. [Home Screen (`src/screens/HomeScreen.tsx`)](#home-screen)
 5. [Connected Screen (`src/screens/ConnectedScreen.tsx`)](#connected-screen)
 6. [App Root (`src/App.tsx`)](#app-root)
@@ -54,16 +54,16 @@ export interface AudioConfig {
 
 **Default:** `{ sampleRate: 48000, channels: 1, format: 's16le', bitDepth: 16, chunkMs: 20, audioSource: 'mic' }`
 
-### `StreamErrorType`
+### `ConnectionErrorType`
 
 ```ts
-export type StreamErrorType = 'network' | 'audio' | 'config' | 'unknown';
+export type ConnectionErrorType = 'network' | 'audio' | 'config' | 'unknown';
 ```
 
-### `StreamMetrics`
+### `ConnectionMetrics`
 
 ```ts
-export interface StreamMetrics {
+export interface ConnectionMetrics {
   rttMs: number | null;                    // Round-trip time to OBS ACK (ms)
   lastAckAtMonotonicMs: number | null;     // Monotonic timestamp of last ACK
   phoneDroppedPackets: number | null;      // Packets dropped by phone queue
@@ -72,10 +72,10 @@ export interface StreamMetrics {
 }
 ```
 
-### `StreamState`
+### `ConnectionState`
 
 ```ts
-export interface StreamState {
+export interface ConnectionState {
   isConnected: boolean;
   isActive: boolean;
   isConnecting: boolean;
@@ -86,12 +86,12 @@ export interface StreamState {
   isMuted: boolean;
   level: number;           // 0..1 RMS
   error: string | null;
-  errorType: StreamErrorType | null;
+  errorType: ConnectionErrorType | null;
   nativeError: string | null;
   obshost: string | null;
   obsport: number | null;
   lastConnectedIP: string | null;
-  metrics: StreamMetrics;
+  metrics: ConnectionMetrics;
 }
 ```
 
@@ -192,9 +192,9 @@ Throws if `performance.now` is unavailable.
 
 ---
 
-## Ultra-Low-Latency Stream Service (`src/services/UltraLowLatencyStreamService.ts`)
+## Ultra-Low-Latency Audio Service (`src/services/UltraLowLatencyAudioService.ts`)
 
-**File:** `src/services/UltraLowLatencyStreamService.ts`
+**File:** `src/services/UltraLowLatencyAudioService.ts`
 
 Native-only audio transport — the app's sole path for audio. Bypasses the JS
 bridge for audio data: `Mic → AudioRecord (5 ms chunks) → Native WebSocket

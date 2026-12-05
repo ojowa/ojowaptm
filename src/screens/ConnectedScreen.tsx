@@ -13,13 +13,13 @@ import {
   ScrollView,
   StatusBar,
 } from 'react-native';
-import type { AudioSource, ObsConnection, StreamState } from '../types';
+import type { AudioSource, ObsConnection, ConnectionState } from '../types';
 import { AUDIO_SOURCE_OPTIONS } from '../types';
 import { monotonicNowMs } from '../services/ObsProtocol';
 
 type ConnectedScreenProps = {
   connection: ObsConnection;
-  state: StreamState;
+  state: ConnectionState;
   phoneIp: string;
   onStop: () => void;
   onToggleMute: () => void;

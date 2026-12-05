@@ -63,7 +63,7 @@ Phone WebSocket client
 │         │                              │                            │
 │         ▼                              ▼                            │
 │  ┌──────────────────────────────────────────────────────────────┐   │
-│  │  UltraLowLatencyStreamService (JS facade)                    │   │
+│  │  UltraLowLatencyAudioService (JS facade)                     │   │
 │  │  └─ UltraLowLatencyAudio (native)                            │   │
 │  │       (AudioRecord capture + OkHttp WebSocket)               │   │
 │  └────────────────────────────┬─────────────────────────────────┘   │
@@ -134,7 +134,7 @@ the phone app to use the same port.
 
 | Component | Threads | Synchronization |
 |-----------|---------|-----------------|
-| `ULLStreamService` | JS + capture + network | Static generation flag, operation IDs |
+| `UltraLowLatencyAudioService` | JS + capture + network | Static generation flag, operation IDs |
 | `UltraLowLatencyAudioModule` | RN thread + capture + network | `Atomic*` fields + `synchronized` |
 | `PcmJitterBuffer` | Network + OBS render | `std::mutex` |
 | `AudioWebSocketServer` | Asio io_service thread | Single-threaded event loop |

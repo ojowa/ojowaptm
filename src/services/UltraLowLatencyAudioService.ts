@@ -1,5 +1,5 @@
 /**
- * UltraLowLatencyStreamService.ts
+ * UltraLowLatencyAudioService.ts
  * 
  * Native-only ultra-low latency audio transport.
  * Bypasses JS bridge entirely for audio data path.
@@ -15,7 +15,7 @@ import {
   NativeEventEmitter,
   EmitterSubscription,
 } from 'react-native';
-import type { AudioSource, ObsConnection } from '../types';
+import type { AudioSource, ConnectionErrorType, ObsConnection } from '../types';
 import { Logger } from '../utils/Logger';
 
 export const MAX_RECONNECT_ATTEMPTS = 10;
@@ -36,12 +36,10 @@ const { UltraLowLatencyAudio } = NativeModules as {
   }
 };
 
-export type StreamErrorType = 'network' | 'audio' | 'config' | 'unknown';
-
 type StateChange = (state: {
   connected: boolean;
   error: string | null;
-  errorType: StreamErrorType | null;
+  errorType: ConnectionErrorType | null;
   nativeError: string | null;
   lastRttMs?: number | null;
   level?: number;
@@ -55,11 +53,11 @@ type StateChange = (state: {
 
 type CaptureError = {
   message: string;
-  type: StreamErrorType;
+  type: ConnectionErrorType;
   timestamp: number;
 };
 
-export class UltraLowLatencyStreamService {
+export class UltraLowLatencyAudioService {
   private static onStateChange: StateChange | null = null;
   private static isActive = false;
   private static errorEmitter: NativeEventEmitter | null = null;
@@ -84,7 +82,7 @@ export class UltraLowLatencyStreamService {
    */
   private static classifyError(message: string): CaptureError {
     const msg = (message || '').toLowerCase();
-    let type: StreamErrorType = 'unknown';
+    let type: ConnectionErrorType = 'unknown';
 
     // Network / connection errors -> OBS not reachable
     if (
@@ -345,8 +343,8 @@ export class UltraLowLatencyStreamService {
     this.isActive = false;
     this.reconnecting = false;
     this.captureStartInProgress = true;
-    UltraLowLatencyStreamService.onStateChange = onStateChange;
-    Logger.info('UltraLowLatencyStreamService.connect called', connection);
+    UltraLowLatencyAudioService.onStateChange = onStateChange;
+    Logger.info('UltraLowLatencyAudioService.connect called', connection);
 
     if (!UltraLowLatencyAudio) {
       this.captureStartInProgress = false;
@@ -430,7 +428,7 @@ export class UltraLowLatencyStreamService {
   }
 
   static isConnected(): boolean {
-    return UltraLowLatencyStreamService.isActive && (UltraLowLatencyAudio?.isCapturing() ?? false);
+    return UltraLowLatencyAudioService.isActive && (UltraLowLatencyAudio?.isCapturing() ?? false);
   }
 
   static async disconnect(): Promise<boolean> {
@@ -450,7 +448,7 @@ export class UltraLowLatencyStreamService {
     }
     this.lastCaptureError = null;
     if (stopSucceeded) this.stopErrorListening();
-    UltraLowLatencyStreamService.onStateChange?.({
+    UltraLowLatencyAudioService.onStateChange?.({
       connected: false,
       error: stopSucceeded ? null : 'Failed to stop native audio workers',
       errorType: stopSucceeded ? null : 'unknown',

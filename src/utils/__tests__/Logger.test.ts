@@ -4,11 +4,11 @@ describe('Logger', () => {
   it('prefixes info messages consistently', () => {
     const spy = jest.spyOn(console, 'info').mockImplementation(() => undefined);
 
-    Logger.info('stream connected', { host: '192.168.1.10', port: 4455 });
+    Logger.info('connection established', { host: '192.168.1.10', port: 4455 });
 
     expect(spy).toHaveBeenCalledWith(
       '[ojowaPTM]',
-      'stream connected',
+      'connection established',
       { host: '192.168.1.10', port: 4455 }
     );
     spy.mockRestore();

@@ -16,7 +16,7 @@ ojowaPTM/
 │   ├── types.ts             # Shared types & constants
 │   ├── services/            # Audio transport & protocol
 │   │   ├── ObsProtocol.ts
-│   │   ├── UltraLowLatencyStreamService.ts
+│   │   ├── UltraLowLatencyAudioService.ts
 │   │   └── __tests__/       # Jest test suites
 │   ├── screens/             # HomeScreen, ConnectedScreen
 │   ├── styles/              # Design tokens (common.ts)
@@ -230,7 +230,7 @@ verification only.
 | Test File | Coverage |
 |-----------|----------|
 | `ObsProtocol.test.ts` | Golden bytes, fragmentation, malformed frames, duplicate/unknown ACKs, fake-clock RTT |
-| `UltraLowLatencyStreamService.test.ts` | Native lifecycle, retry, error classification |
+| `UltraLowLatencyAudioService.test.ts` | Native lifecycle, retry, error classification |
 | `Logger.test.ts` | Logger formatting and levels |
 
 ### OBS Plugin (CTest)

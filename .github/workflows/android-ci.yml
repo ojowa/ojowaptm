@@ -254,7 +254,7 @@ jobs:
             Google Play publishing uses `ojowaptm-release.aab`.
 
             ### Protocol
-            Streams mono s16le PCM over WebSocket port 4455 using the `ojowaptm-audio-v1` subprotocol. UDP discovery remains on port 8766.
+            Sends mono s16le PCM over WebSocket to the plugin's listen port (default 4455) using the `ojowaptm-audio-v1` subprotocol. Connect by entering the OBS PC IP and port manually.
           files: dist/*
           draft: false
           prerelease: false

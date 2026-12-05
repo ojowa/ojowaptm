@@ -24,7 +24,7 @@ jest.mock('react-native', () => {
   };
 });
 
-import { UltraLowLatencyStreamService } from '../UltraLowLatencyStreamService';
+import { UltraLowLatencyAudioService } from '../UltraLowLatencyAudioService';
 
 const reactNativeMock = jest.requireMock('react-native') as {
   __mockListeners: Map<string, (params: any) => void>;
@@ -35,7 +35,7 @@ const reactNativeMock = jest.requireMock('react-native') as {
   };
 };
 
-describe('UltraLowLatencyStreamService audio levels', () => {
+describe('UltraLowLatencyAudioService audio levels', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     reactNativeMock.__mockListeners.clear();
@@ -43,13 +43,13 @@ describe('UltraLowLatencyStreamService audio levels', () => {
   });
 
   afterEach(async () => {
-    await UltraLowLatencyStreamService.disconnect();
+    await UltraLowLatencyAudioService.disconnect();
     jest.useRealTimers();
   });
 
-  it('forwards native microphone levels to the stream state callback', async () => {
+  it('forwards native microphone levels to the connection state callback', async () => {
     const onStateChange = jest.fn();
-    await UltraLowLatencyStreamService.connect(
+    await UltraLowLatencyAudioService.connect(
       { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange
@@ -72,7 +72,7 @@ describe('UltraLowLatencyStreamService audio levels', () => {
     const startCapture = reactNativeMock.__mockAudioModule.startCapture;
     startCapture.mockClear();
     startCapture.mockResolvedValue(undefined);
-    await UltraLowLatencyStreamService.connect(
+    await UltraLowLatencyAudioService.connect(
       { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange
@@ -114,7 +114,7 @@ describe('UltraLowLatencyStreamService audio levels', () => {
 
   it('reports native phone queue and packet-drop metrics', async () => {
     const onStateChange = jest.fn();
-    await UltraLowLatencyStreamService.connect(
+    await UltraLowLatencyAudioService.connect(
       { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange
@@ -140,7 +140,7 @@ describe('UltraLowLatencyStreamService audio levels', () => {
     startCapture.mockRejectedValue(new Error('WebSocket connection failed'));
     reactNativeMock.__mockAudioModule.isCapturing.mockReturnValue(false);
 
-    const connection = UltraLowLatencyStreamService.connect(
+    const connection = UltraLowLatencyAudioService.connect(
       { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange

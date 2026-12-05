@@ -10,7 +10,7 @@ ojowaPTM/
 ├── obs-plugin/              # C++ OBS Studio plugin
 ├── docs/                    # All documentation (architecture, deployment, pipeline, audits)
 ├── src/                     # React Native TypeScript source
-│   ├── services/            # Audio capture, WebSocket stream, protocol
+│   ├── services/            # Audio transport & protocol
 │   └── screens/             # HomeScreen, ConnectedScreen
 ├── .github/workflows/       # CI/CD (Android CI, OBS plugin CI)
 ├── README.md                # User + developer guide
