@@ -1,8 +1,8 @@
 # ojowaPTM — API Reference
 
 This document is the complete API reference for the ojowaPTM TypeScript/JavaScript
-source code. It covers the shared types, audio capture service, WebSocket stream
-service, protocol encoder/decoder, ultra-low-latency stream service, screens,
+source code. It covers the shared types, protocol encoder/decoder, the
+ultra-low-latency stream service (the app's sole audio transport), screens,
 utility logger, and design tokens.
 
 ---
@@ -11,14 +11,12 @@ utility logger, and design tokens.
 
 1. [Shared Types (`src/types.ts`)](#shared-types-src-typests)
 2. [Protocol (`src/services/ObsProtocol.ts`)](#protocol-src-services-obsp protocolts)
-3. [WebSocket Stream Service (`src/services/WebSocketStreamService.ts`)](#websocket-stream-service)
-4. [Audio Capture Service (`src/services/AudioCaptureService.ts`)](#audio-capture-service)
-5. [Ultra-Low-Latency Stream Service (`src/services/UltraLowLatencyStreamService.ts`)](#ultra-low-latency-stream-service)
-6. [Home Screen (`src/screens/HomeScreen.tsx`)](#home-screen)
-7. [Streaming Screen (`src/screens/StreamingScreen.tsx`)](#streaming-screen)
-8. [App Root (`src/App.tsx`)](#app-root)
-9. [Logger (`src/utils/Logger.ts`)](#logger)
-10. [Design Tokens (`src/styles/common.ts`)](#design-tokens)
+3. [Ultra-Low-Latency Stream Service (`src/services/UltraLowLatencyStreamService.ts`)](#ultra-low-latency-stream-service)
+4. [Home Screen (`src/screens/HomeScreen.tsx`)](#home-screen)
+5. [Streaming Screen (`src/screens/StreamingScreen.tsx`)](#streaming-screen)
+6. [App Root (`src/App.tsx`)](#app-root)
+7. [Logger (`src/utils/Logger.ts`)](#logger)
+8. [Design Tokens (`src/styles/common.ts`)](#design-tokens)
 
 ---
 
@@ -31,13 +29,7 @@ Central type definitions and constants used across the mobile app.
 ### `AudioSource`
 
 ```ts
-export type AudioSource =
-  | 'mic'
-  | 'jack'
-  | 'default'
-  | 'voice_communication'
-  | 'voice_recognition'
-  | 'camcorder';
+export type AudioSource = 'mic' | 'jack';
 ```
 
 Android `MediaRecorder.AudioSource` mapping:
@@ -46,10 +38,6 @@ Android `MediaRecorder.AudioSource` mapping:
 |-------|------------------|-------|
 | `mic` | `MIC` | Built-in Mic |
 | `jack` | `VOICE_COMMUNICATION` | Headset Jack / Wired Mic |
-| `default` | `DEFAULT` | Default |
-| `voice_communication` | `VOICE_COMMUNICATION` | Voice Communication |
-| `voice_recognition` | `VOICE_RECOGNITION` | Voice Recognition |
-| `camcorder` | `CAMCORDER` | Camcorder |
 
 ### `AudioConfig`
 
@@ -204,12 +192,13 @@ Throws if `performance.now` is unavailable.
 
 ---
 
-## WebSocket Stream Service (`src/services/WebSocketStreamService.ts`)
+## Ultra-Low-Latency Stream Service (`src/services/UltraLowLatencyStreamService.ts`)
 
-**File:** `src/services/WebSocketStreamService.ts`
+**File:** `src/services/UltraLowLatencyStreamService.ts`
 
-Standard-mode WebSocket client for streaming PCM to the OBS plugin. Uses the
-global `WebSocket` API, reconnects automatically, and reports ACK-based RTT.
+Native-only audio transport — the app's sole streaming path. Bypasses the JS
+bridge for audio data: `Mic → AudioRecord (5 ms chunks) → Native WebSocket
+(OkHttp) → OBS Plugin`.
 
 ### Constants
 
@@ -218,155 +207,16 @@ global `WebSocket` API, reconnects automatically, and reports ACK-based RTT.
 | `MAX_RECONNECT_ATTEMPTS` | `10` |
 | `RECONNECT_DELAY_STEP_MS` | `1000` |
 | `MAX_RECONNECT_DELAY_MS` | `10000` |
-| `CONNECT_TIMEOUT_MS` (private) | `5000` |
-| `MAX_BUFFERED_BYTES` (private) | `262144` (256 KiB) |
-| `AUDIO_WEBSOCKET_PATH` (private) | `'/audio'` |
-
-### `WebSocketStreamService.connect(connection, onStateChange)`
-
-```ts
-static connect(
-  connection: ObsConnection,
-  onStateChange: StateChange
-): Promise<boolean>
-```
-
-Initiates a WebSocket connection to `ws://<host>:<port>/audio?source=<source_id>`
-with subprotocol `ojowaptm-audio-v1`. Returns a promise that resolves when the
-connection is established or fails after exhausting retries.
-
-Automatically disconnects any existing active session before starting.
-
-**Reconnect behavior:** Up to 10 attempts with linearly increasing delay
-(1s, 2s, …, 10s). A successful connection resets the retry budget.
-
-### `WebSocketStreamService.testConnection(connection)`
-
-```ts
-static testConnection(connection: ObsConnection): Promise<number>
-```
-
-Network-only connection test. Sends a silent audio frame (sequence
-`0x7ffffffe`) and waits for the matching ACK. Resolves with RTT in ms.
-Does **not** start microphone capture or request permissions.
-
-### `WebSocketStreamService.sendPcm(config, pcm)`
-
-```ts
-static sendPcm(config: AudioConfig, pcm: Int16Array): boolean
-```
-
-Sends one PCM audio frame over the active WebSocket. Returns `true` on success,
-`false` if the frame was dropped (backpressure, not connected, invalid config).
-
-**Dropped when:**
-- No active session or socket not open
-- `bufferedAmount >= 256 KiB` (backpressure)
-- PCM length is 0
-- Config is not 48 kHz / mono / s16le / bitDepth 16
-- Payload > 8192 bytes
-
-### `WebSocketStreamService.isConnected()`
-
-```ts
-static isConnected(): boolean
-```
-
-Returns whether the active session is connected.
-
-### `WebSocketStreamService.disconnect()`
-
-```ts
-static disconnect(): void
-```
-
-Closes the active WebSocket, cancels all timers, clears pending ACKs, and
-notifies the state change callback.
-
-### `WebSocketStreamService.getIsReconnecting()`
-
-```ts
-static getIsReconnecting(): boolean
-```
-
-Returns whether a reconnect is currently scheduled.
-
----
-
-## Audio Capture Service (`src/services/AudioCaptureService.ts`)
-
-**File:** `src/services/AudioCaptureService.ts`
-
-Standard-mode audio capture bridge to the native `AudioMicModule`. Delivers
-Base64-encoded PCM chunks from Android `AudioRecord` to JavaScript.
-
-### Callbacks
-
-```ts
-type PcmCallback   = (pcm: Int16Array) => void;
-type LevelCallback = (level: number) => void;   // 0..1 RMS
-type ErrorCallback = (message: string, type: StreamErrorType) => void;
-```
-
-### `AudioCaptureService.startCapture(config, onPcm, onLevel, onError?)`
-
-```ts
-static startCapture(
-  config: AudioConfig,
-  onPcm: PcmCallback,
-  onLevel: LevelCallback,
-  onError?: ErrorCallback
-): Promise<boolean>
-```
-
-Starts `AudioRecord` capture. Serialized via an internal promise queue so
-start/stop/setAudioSource never overlap.
-
-### `AudioCaptureService.stopCapture()`
-
-```ts
-static stopCapture(): Promise<void>
-```
-
-Stops capture, releases the native recorder, and removes event subscriptions.
-
-### `AudioCaptureService.setAudioSource(source)`
-
-```ts
-static setAudioSource(source: AudioSource): Promise<void>
-```
-
-Stops capture, reconfigures the audio source, and restarts capture atomically.
-
-### `AudioCaptureService.isCapturing()`
-
-```ts
-static isCapturing(): boolean
-```
-
-### Lifecycle Guarantees
-
-- Start/stop are serialized; a new start waits for any in-flight stop.
-- Capture generation counter prevents stale events from a previous session.
-- On capture error, the service stops capture and reports via `onError`.
-
----
-
-## Ultra-Low-Latency Stream Service (`src/services/UltraLowLatencyStreamService.ts`)
-
-**File:** `src/services/UltraLowLatencyStreamService.ts`
-
-Native-only ultra-low-latency audio streaming. Bypasses the JS bridge for audio
-data: `Mic → AudioRecord (5 ms chunks) → Native WebSocket (OkHttp) → OBS Plugin`.
 
 ### Class Methods
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `connect` | `(connection, audioSource, onStateChange) → Promise<boolean>` | Configures server, source, starts capture with retry |
+| `testConnection` | `(connection) → Promise<number>` | Network-only RTT test (no microphone capture) |
 | `setMuted` | `(muted: boolean) → void` | Applies mute natively (fills PCM with silence) |
 | `disconnect` | `() → Promise<boolean>` | Stops capture, closes socket, clears subscriptions |
-| `isConnected` | `() → boolean` | True if streaming and native module is capturing |
+| `isConnected` | `() → boolean` | True if connected and native module is capturing |
 | `getFramesSent` | `() → number` | Total audio frames sent to OBS |
 | `getLastError` | `() → CaptureError \| null` | Last native error for debugging |
 
@@ -395,15 +245,13 @@ Main connection and configuration screen.
 
 ### Features
 
-- **OBS connection:** IP + port input, port validation (1024–65535)
-- **Connection test:** Network-only ping/PONG (no microphone capture)
-- **Audio source:** 6 source options (mic, jack, default, voice_communication,
-  voice_recognition, camcorder)
-- **Ultra-low-latency toggle:** Switch between standard JS bridge and native
-  WebSocket path (disabled while streaming)
-- **Start/Stop stream:** Idempotent stop/cleanup on disconnect, error, unmount
-- **Mute:** Reads current mute state via `isMutedRef`; standard mode sends
-  silence PCM while muted
+- **OBS connection:** IP + port + Source ID input, port validation (1024–65535)
+- **Connection test:** Network-only RTT test via the native module (no
+  microphone capture)
+- **Audio source:** 2 source options (mic, jack)
+- **Connect/Disconnect:** Connecting starts microphone capture and audio
+  transmission immediately; idempotent cleanup on disconnect, error, unmount
+- **Mute:** Applies mute natively via `setMuted` (PCM filled with silence)
 - **Subnet mismatch detection:** Warns if phone and OBS PC are on different /24s
 
 ### Constants
@@ -420,7 +268,8 @@ Main connection and configuration screen.
 
 **File:** `src/screens/StreamingScreen.tsx`
 
-Active streaming screen showing real-time meters, RTT, and transport diagnostics.
+Connected screen shown while audio is flowing to OBS, with real-time meters,
+RTT, and transport diagnostics.
 
 ### Displayed Metrics
 
@@ -429,9 +278,9 @@ Active streaming screen showing real-time meters, RTT, and transport diagnostics
 | Mic Level | `state.level` | 0..1 RMS from audio callback |
 | Transport ACK RTT | `state.metrics.rttMs` | Send-to-ACK round trip, not playback |
 | RTT Staleness | `state.metrics.lastAckAtMonotonicMs` | Stale after 2000 ms without ACK |
-| Queued Packets | `state.metrics.phoneQueuedPackets` | ULL mode only |
-| Pending ACKs | `state.metrics.pendingAcknowledgements` | ULL mode only |
-| Dropped Packets | `state.metrics.phoneDroppedPackets` | ULL mode only |
+| Queued Packets | `state.metrics.phoneQueuedPackets` | Phone-side transport queue |
+| Pending ACKs | `state.metrics.pendingAcknowledgements` | Awaiting OBS acknowledgement |
+| Dropped Packets | `state.metrics.phoneDroppedPackets` | Phone-side dropped packets |
 
 ### Constants
 

@@ -2,7 +2,7 @@
  * ojowaPTM — shared types
  */
 
-export type AudioSource = 'mic' | 'jack' | 'default' | 'voice_communication' | 'voice_recognition' | 'camcorder';
+export type AudioSource = 'mic' | 'jack';
 
 export interface AudioConfig {
   sampleRate: number;      // 48000
@@ -66,10 +66,6 @@ export const DEFAULT_AUDIO_CONFIG: AudioConfig = {
 export const AUDIO_SOURCE_OPTIONS: { value: AudioSource; label: string }[] = [
   { value: 'mic', label: 'Built-in Mic' },
   { value: 'jack', label: 'Headset Jack / Wired Mic' },
-  { value: 'default', label: 'Default' },
-  { value: 'voice_communication', label: 'Voice Communication' },
-  { value: 'voice_recognition', label: 'Voice Recognition' },
-  { value: 'camcorder', label: 'Camcorder' },
 ];
 
 export const DEFAULT_OBS_PORT = 4455;

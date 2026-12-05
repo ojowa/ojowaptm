@@ -12,39 +12,26 @@ Phone (Android, React Native)  ◄──WebSocket WiFi──►  PC (OBS + ojowa
 
 ## Architecture Overview
 
-The system has two independent audio paths and a shared OBS plugin receiver.
+The phone captures audio natively and sends it over a single WebSocket path to
+the shared OBS plugin receiver.
 
-### Path 1: Standard Mode (JS Bridge)
-
-```
-Android Mic
-  → AudioRecord (48kHz, mono, s16le, 20ms chunks)
-  → Base64-encode PCM
-  → React Native bridge (AudioMicModule → AudioCaptureService)
-  → JavaScript (WebSocketStreamService)
-  → WebSocket binary frames (ojowaptm-audio-v1)
-  → OBS plugin WebSocket server
-  → PcmJitterBuffer (250 ms max)
-  → OBS audio render callback (float planar)
-```
-
-PCM is Base64-encoded when crossing the native↔JS boundary, then re-encoded to
-binary before sending over WebSocket.
-
-### Path 2: Ultra-Low-Latency Mode (Native)
+### Audio Path (Native, Ultra-Low-Latency)
 
 ```
 Android Mic
   → AudioRecord (48kHz, mono, s16le, 5ms chunks)
   → Native OkHttp WebSocket (bypasses JS bridge)
   → WebSocket binary frames (ojowaptm-audio-v1)
-  → OBS plugin WebSocket server
-  → PcmJitterBuffer (250 ms max)
+     ws://<OBS-host>:4455/audio?source=<source_id>
+  → OBS plugin shared WebSocket server (one port for all sources)
+  → PcmJitterBuffer (250 ms max, per source)
   → OBS audio render callback (float planar)
 ```
 
 Audio data never crosses the JS bridge. Only control events (RTT, stats, level,
-errors) cross the bridge via React Native NativeEventEmitter.
+errors) cross the bridge via React Native NativeEventEmitter. Connecting starts
+microphone capture and audio transmission immediately — there is no separate
+"start streaming" step.
 
 ### OBS Plugin Receiver
 
@@ -69,22 +56,22 @@ Phone WebSocket client
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │                         ANDROID PHONE                               │
-│  ┌─────────────┐  ┌──────────────────┐  ┌─────────────────────┐   │
-│  │  HomeScreen │  │ StreamingScreen  │  │  StreamingScreen    │   │
-│  │  (React)    │  │   (React)        │  │   (React Native)    │   │
-│  └──────┬──────┘  └────────┬─────────┘  └──────────┬──────────┘   │
-│         │                  │                         │              │
-│         ▼                  ▼                         ▼              │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │  AudioCaptureService (standard)      ULLStreamService       │   │
-│  │  └─ AudioMicModule (native)          └─ UltraLowLatencyAudio│   │
-│  │       (AudioRecord)                    (OkHttp WS)           │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│                          │                                          │
-│                          ▼                                          │
-│                   WiFi (LAN)                                        │
-│                          │                                          │
-│                          ▼                                          │
+│  ┌─────────────┐  ┌──────────────────────────────────────────────┐ │
+│  │  HomeScreen │  │  StreamingScreen (connected view)            │ │
+│  │  (React)    │  │  (React)                                     │ │
+│  └──────┬──────┘  └────────────────────┬─────────────────────────┘ │
+│         │                              │                            │
+│         ▼                              ▼                            │
+│  ┌──────────────────────────────────────────────────────────────┐   │
+│  │  UltraLowLatencyStreamService (JS facade)                    │   │
+│  │  └─ UltraLowLatencyAudio (native)                            │   │
+│  │       (AudioRecord capture + OkHttp WebSocket)               │   │
+│  └────────────────────────────┬─────────────────────────────────┘   │
+│                               │                                     │
+│                               ▼                                     │
+│                        WiFi (LAN)                                   │
+│                               │                                     │
+│                               ▼                                     │
 │  ┌─────────────────────────────────────────────────────────────┐   │
 │  │                    OBS + ojowaPTM PLUGIN                      │   │
 │  │  ┌─────────────────┐                        ┌───────────────┐  │   │
@@ -95,33 +82,21 @@ Phone WebSocket client
 │  │           │                                         │           │   │
 │  │           ▼                                         ▼           │   │
 │  │     PcmJitterBuffer ◄───────────────────────────────┘           │   │
-│  │     (250 ms max)                                                 │   │
+│  │     (250 ms max, per source)                                     │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Data Flow Details
 
-### Standard Mode PCM Path
-
-1. `AudioMicModule` reads `AudioRecord` → byte[]
-2. Byte[] → Base64 string → `onAudioData` event → JS
-3. `AudioCaptureService` decodes Base64 → `Int16Array`
-4. JS callback: if muted, `pcm.fill(0)`; then `WebSocketStreamService.sendPcm()`
-5. `sendPcm` validates config (48k/16/mono/s16le), size ≤ 8192 bytes
-6. `ObsProtocol.encodeAudioMessage(seq, pcm)` → `Uint8Array`
-7. `socket.send(bytes)` → WebSocket binary frame
-8. Plugin receives, validates, queues, ACKs
-9. JS `AckTracker.acknowledge(seq)` → RTT in ms → UI
-
-### Ultra-Low-Latency PCM Path
+### PCM Path
 
 1. `UltraLowLatencyAudioModule.captureLoop` reads `AudioRecord` → byte[]
 2. If muted, `Arrays.fill(pcm, 0)`
 3. `buildAudioMessage(sequence, pcm)` → byte[] (4-byte LE seq + PCM)
 4. Push to `ArrayBlockingQueue<AudioPacket>` (capacity 4, drop-oldest)
 5. `networkLoop` pops packet → `webSocket.send(ByteString.of(bytes))`
-6. Plugin receives → same as standard path
+6. Plugin receives, validates, queues, ACKs
 7. Plugin ACK → `handleAcknowledgement` → `sendRtt` event → JS UI
 
 ---
@@ -129,13 +104,13 @@ Phone WebSocket client
 ## State Machine
 
 ```
-IDLE ──(START)──► CONNECTING ──(WS open + subprotocol)──► STREAMING
+IDLE ──(CONNECT)──► CONNECTING ──(WS open + capture started)──► LIVE
    ▲                │  │                                  │
    │                │  └─(failure)──► RECONNECTING (≤10)──┘
    │                │                                      │
-   │                └─(retry exhausted)──► ERROR ──(STOP)─┘
+   │                └─(retry exhausted)──► ERROR ──(DISCONNECT)─┘
    │                                               │
-   └─(STOP / disconnect / error / unmount)─────────┘
+   └─(DISCONNECT / error / unmount)────────────────┘
          (idempotent teardown: stops capture, closes WS,
           clears timers, resets metrics)
 ```
@@ -159,9 +134,7 @@ the phone app to use the same port.
 
 | Component | Threads | Synchronization |
 |-----------|---------|-----------------|
-| `AudioCaptureService` | JS + native capture | Promise queue serialization, generation counter |
 | `ULLStreamService` | JS + capture + network | Static generation flag, operation IDs |
-| `AudioMicModule` | RN thread + capture thread | `lifecycleLock` + `AtomicBoolean` |
 | `UltraLowLatencyAudioModule` | RN thread + capture + network | `Atomic*` fields + `synchronized` |
 | `PcmJitterBuffer` | Network + OBS render | `std::mutex` |
 | `AudioWebSocketServer` | Asio io_service thread | Single-threaded event loop |

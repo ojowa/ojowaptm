@@ -12,8 +12,9 @@ Phone (Android, React Native)  ◄──WebSocket WiFi──►  PC (OBS + ojowa
 
 ## Mobile App (Android)
 
-Built as a bare React Native app with a native `AudioMicModule` using Android
-`AudioRecord` for real-time PCM capture.
+Built as a bare React Native app with a native `UltraLowLatencyAudioModule`
+using Android `AudioRecord` for real-time PCM capture, sent directly over an
+OkHttp WebSocket to the OBS plugin.
 
 ### Prerequisites
 - Node.js + npm
@@ -165,14 +166,12 @@ at 48 kHz mono s16le; OBS output must be 48 kHz.
 
 ## Files
 - `src/App.tsx` — Navigation root
-- `src/screens/HomeScreen.tsx` — Main UI: connect, stream, mute, level meter
-- `src/screens/StreamingScreen.tsx` — Streaming screen: RTT, meters, stop/mute
-- `src/services/AudioCaptureService.ts` — Bridge to native AudioRecord (standard mode)
-- `src/services/WebSocketStreamService.ts` — WebSocket client, reconnects, backpressure, ACK RTT
+- `src/screens/HomeScreen.tsx` — Main UI: connect, mute, level meter
+- `src/screens/StreamingScreen.tsx` — Connected screen: RTT, meters, disconnect/mute
 - `src/services/ObsProtocol.ts` — Shared message encoding and ACK tracking
-- `src/services/UltraLowLatencyStreamService.ts` — Native capture lifecycle, reconnects, transport metrics
+- `src/services/UltraLowLatencyStreamService.ts` — Transport facade: connect, reconnects, connection test, transport metrics
 - `src/types.ts` — Shared types & constants
-- `android/app/src/main/java/com/ojowacam/ojowaPTM/AudioMicModule.java` — Native AudioRecord capture
+- `android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java` — Native AudioRecord capture + OkHttp WebSocket
 - `obs-plugin/` — OBS plugin source, headers, tests, build, deployment scripts, documentation, and MSI definition
 - `docs/obs-plugin-architecture.md` — OBS plugin architecture audit and implementation status
 - `docs/obs-plugin-deployment.md` — MSI build and deployment guide

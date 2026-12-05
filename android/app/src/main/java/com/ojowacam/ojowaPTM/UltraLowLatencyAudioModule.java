@@ -110,17 +110,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
         }
         switch (source) {
             case "jack":
-            case "voice_communication":
                 selectedAudioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
-                break;
-            case "default":
-                selectedAudioSource = MediaRecorder.AudioSource.DEFAULT;
-                break;
-            case "voice_recognition":
-                selectedAudioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION;
-                break;
-            case "camcorder":
-                selectedAudioSource = MediaRecorder.AudioSource.CAMCORDER;
                 break;
             case "mic":
                 selectedAudioSource = MediaRecorder.AudioSource.MIC;

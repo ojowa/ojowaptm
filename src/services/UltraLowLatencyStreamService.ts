@@ -17,11 +17,10 @@ import {
 } from 'react-native';
 import type { AudioSource, ObsConnection } from '../types';
 import { Logger } from '../utils/Logger';
-import {
-  MAX_RECONNECT_ATTEMPTS,
-  MAX_RECONNECT_DELAY_MS,
-  RECONNECT_DELAY_STEP_MS,
-} from './WebSocketStreamService';
+
+export const MAX_RECONNECT_ATTEMPTS = 10;
+export const RECONNECT_DELAY_STEP_MS = 1000;
+export const MAX_RECONNECT_DELAY_MS = 10000;
 
 const { UltraLowLatencyAudio } = NativeModules as {
   UltraLowLatencyAudio?: {
@@ -33,6 +32,7 @@ const { UltraLowLatencyAudio } = NativeModules as {
     stopCapture(): Promise<void>;
     isCapturing(): boolean;
     getFramesSent(): number;
+    testConnection(host: string, port: number): Promise<number>;
   }
 };
 
@@ -410,6 +410,23 @@ export class UltraLowLatencyStreamService {
   static setMuted(muted: boolean): void {
     if (!UltraLowLatencyAudio) throw new Error('UltraLowLatencyAudio native module not available');
     UltraLowLatencyAudio.setMuted(muted);
+  }
+
+  /**
+   * Network-only round-trip test against the OBS plugin. Opens a short-lived
+   * WebSocket, sends one silent audio frame, and resolves with the measured
+   * RTT in milliseconds. Does not start microphone capture.
+   */
+  static async testConnection(connection: ObsConnection): Promise<number> {
+    if (!UltraLowLatencyAudio) {
+      throw new Error('UltraLowLatencyAudio native module not available');
+    }
+    UltraLowLatencyAudio.setServer(
+      connection.host,
+      connection.port,
+      connection.sourceId || 1
+    );
+    return UltraLowLatencyAudio.testConnection(connection.host, connection.port);
   }
 
   static isConnected(): boolean {

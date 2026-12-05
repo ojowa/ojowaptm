@@ -1,6 +1,7 @@
 /**
  * HomeScreen.tsx — ojowaPTM main screen.
- * Phone as Mic: connect to OBS and stream your Android microphone over WiFi.
+ * Phone as Mic: connect to OBS and send your Android microphone over WiFi.
+ * Connecting starts microphone capture and audio transmission immediately.
  */
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
@@ -9,7 +10,6 @@ import {
   Text,
   View,
   TouchableOpacity,
-  Switch,
   ScrollView,
   TextInput,
   ActivityIndicator,
@@ -18,24 +18,21 @@ import {
   Platform,
   PermissionsAndroid,
 } from 'react-native';
-import { AudioCaptureService } from '../services/AudioCaptureService';
 import { monotonicNowMs } from '../services/ObsProtocol';
 import {
   MAX_RECONNECT_ATTEMPTS,
-  WebSocketStreamService,
-} from '../services/WebSocketStreamService';
-import { UltraLowLatencyStreamService } from '../services/UltraLowLatencyStreamService';
+  UltraLowLatencyStreamService,
+} from '../services/UltraLowLatencyStreamService';
 import StreamingScreen from './StreamingScreen';
 import { Logger } from '../utils/Logger';
 import type {
-  AudioConfig,
   AudioSource,
   ObsConnection,
   StreamState,
   StreamErrorType,
   StreamMetrics,
 } from '../types';
-import { DEFAULT_AUDIO_CONFIG, DEFAULT_OBS_PORT, AUDIO_SOURCE_OPTIONS } from '../types';
+import { DEFAULT_OBS_PORT, AUDIO_SOURCE_OPTIONS } from '../types';
 import { baseStyles, buttonVariantStyles, statusBadgeStyles } from '../styles/common';
 
 const METRICS_UI_INTERVAL_MS = 250;
@@ -119,7 +116,6 @@ const isValidIpv4Address = (address: string): boolean => {
 };
 
 export default function HomeScreen() {
-  const [config, setConfig] = useState<AudioConfig>(DEFAULT_AUDIO_CONFIG);
   const [connection, setConnection] = useState<ObsConnection>({
     host: '',
     port: DEFAULT_OBS_PORT,
@@ -145,7 +141,6 @@ export default function HomeScreen() {
   });
   const [ipAddress, setIpAddress] = useState<string>('');
   const [audioSource, setAudioSource] = useState<AudioSource>('mic');
-  const [ultraLowLatency, setUltraLowLatency] = useState<boolean>(false);
   const [isTestingConnection, setIsTestingConnection] = useState(false);
   const mountedRef = useRef(true);
   const operationRef = useRef(0);
@@ -212,16 +207,6 @@ export default function HomeScreen() {
     const cleanupErrors: string[] = [];
     const task = Promise.resolve().then(async () => {
       try {
-        await AudioCaptureService.stopCapture();
-      } catch (error) {
-        cleanupErrors.push(error instanceof Error ? error.message : String(error));
-      }
-      try {
-        WebSocketStreamService.disconnect();
-      } catch (error) {
-        cleanupErrors.push(error instanceof Error ? error.message : String(error));
-      }
-      try {
         const stopped = await UltraLowLatencyStreamService.disconnect();
         if (!stopped) cleanupErrors.push('Native audio workers did not stop cleanly');
       } catch (error) {
@@ -230,7 +215,7 @@ export default function HomeScreen() {
 
       if (mountedRef.current) {
         const cleanupMessage = cleanupErrors.length > 0
-          ? `Stream cleanup failed: ${cleanupErrors.join('; ')}`
+          ? `Connection cleanup failed: ${cleanupErrors.join('; ')}`
           : null;
         setState((prev) => ({
           ...prev,
@@ -248,7 +233,7 @@ export default function HomeScreen() {
       }
     }).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      Logger.error('Unexpected stream cleanup failure:', error);
+      Logger.error('Unexpected connection cleanup failure:', error);
       if (mountedRef.current) {
         setState((prev) => ({
           ...prev,
@@ -259,7 +244,7 @@ export default function HomeScreen() {
           isMuted: false,
           level: 0,
           metrics: EMPTY_METRICS,
-          error: `Stream cleanup failed: ${message}`,
+          error: `Connection cleanup failed: ${message}`,
           errorType: 'unknown',
           nativeError: message,
         }));
@@ -275,14 +260,14 @@ export default function HomeScreen() {
   const toggleMute = useCallback(() => {
     const newMuted = !isMutedRef.current;
     try {
-      if (ultraLowLatency) UltraLowLatencyStreamService.setMuted(newMuted);
+      UltraLowLatencyStreamService.setMuted(newMuted);
       isMutedRef.current = newMuted;
       setState((prev) => ({ ...prev, isMuted: newMuted, level: newMuted ? 0 : prev.level }));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       void stopStream({ message, errorType: 'audio' });
     }
-  }, [stopStream, ultraLowLatency]);
+  }, [stopStream]);
 
   // T13: Reconnect UX helpers
   const getConnectionBadgeStyle = () => {
@@ -290,7 +275,6 @@ export default function HomeScreen() {
     if (state.isReconnecting) return styles.statusConnecting;
     if (state.isConnected) return styles.statusConnected;
     if (state.isConnecting) return styles.statusConnecting;
-    if (WebSocketStreamService.getIsReconnecting()) return styles.statusConnecting;
     return styles.statusIdle;
   };
 
@@ -301,7 +285,6 @@ export default function HomeScreen() {
     }
     if (state.isConnected) return 'CONNECTED';
     if (state.isConnecting) return 'CONNECTING…';
-    if (WebSocketStreamService.getIsReconnecting()) return 'RECONNECTING…';
     return 'DISCONNECTED';
   };
 
@@ -322,24 +305,14 @@ export default function HomeScreen() {
   };
 
   const updateAudioSource = async (source: AudioSource) => {
-    if (state.isStreaming && ultraLowLatency) {
+    if (state.isStreaming) {
       Alert.alert(
-        'Stop stream to change source',
-        'The low-latency audio source can only be changed before starting a stream.'
+        'Disconnect to change source',
+        'The audio source can only be changed before connecting.'
       );
       return;
     }
-    try {
-      if (AudioCaptureService.isCapturing()) {
-        await AudioCaptureService.setAudioSource(source);
-      }
-      setAudioSource(source);
-      setConfig((prev) => ({ ...prev, audioSource: source }));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      Alert.alert('Audio source change failed', message);
-      if (state.isStreaming) void stopStream({ message, errorType: 'audio' });
-    }
+    setAudioSource(source);
   };
 
   const handleStateChange = useCallback(
@@ -429,7 +402,7 @@ export default function HomeScreen() {
     [clearMetrics, connection.host, stopStream, updateMetrics]
   );
 
-  const toggleStream = async () => {
+  const toggleConnection = async () => {
     if (isTestingConnection) return;
     if (state.isConnecting) {
       await stopStream();
@@ -467,14 +440,14 @@ export default function HomeScreen() {
           PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
           {
             title: 'Microphone Permission',
-            message: 'ojowaPTM needs access to your microphone to stream audio to OBS.',
+            message: 'ojowaPTM needs access to your microphone to send audio to OBS.',
             buttonNeutral: 'Ask Me Later',
             buttonNegative: 'Cancel',
             buttonPositive: 'OK',
           }
         );
         if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-          throw Object.assign(new Error('Microphone permission is required to stream audio.'), {
+          throw Object.assign(new Error('Microphone permission is required to send audio.'), {
             errorType: 'audio' as StreamErrorType,
           });
         }
@@ -483,39 +456,16 @@ export default function HomeScreen() {
       if (!mountedRef.current || operationRef.current !== operation) return;
       const onTransportState = (next: TransportState) => handleStateChange(next, operation);
 
-      if (ultraLowLatency) {
-        UltraLowLatencyStreamService.setMuted(isMutedRef.current);
-        const connected = await UltraLowLatencyStreamService.connect(
-          connection,
-          audioSource,
-          onTransportState
-        );
-        if (!mountedRef.current || operationRef.current !== operation) return;
-        if (!connected) throw new Error('Failed to start ultra-low latency mode.');
-      } else {
-        const connected = await WebSocketStreamService.connect(connection, onTransportState);
-        if (!mountedRef.current || operationRef.current !== operation) return;
-        if (!connected) throw new Error('Failed to connect to OBS. Check IP and port.');
-
-        const started = await AudioCaptureService.startCapture(
-          config,
-          (pcm) => {
-            if (!mountedRef.current || operationRef.current !== operation) return;
-            if (isMutedRef.current) pcm.fill(0);
-            if (WebSocketStreamService.isConnected()) WebSocketStreamService.sendPcm(config, pcm);
-          },
-          (level) => {
-            if (!mountedRef.current || operationRef.current !== operation) return;
-            setState((prev) => ({ ...prev, level: isMutedRef.current ? 0 : level }));
-          },
-          (message, errorType) => {
-            if (!mountedRef.current || operationRef.current !== operation) return;
-            void stopStream({ message, errorType });
-          }
-        );
-        if (!mountedRef.current || operationRef.current !== operation) return;
-        if (!started) throw new Error('Failed to start microphone capture.');
-      }
+      // Connecting starts microphone capture and audio transmission
+      // immediately — there is no separate "start streaming" step.
+      UltraLowLatencyStreamService.setMuted(isMutedRef.current);
+      const connected = await UltraLowLatencyStreamService.connect(
+        connection,
+        audioSource,
+        onTransportState
+      );
+      if (!mountedRef.current || operationRef.current !== operation) return;
+      if (!connected) throw new Error('Failed to connect to OBS. Check IP, port, and Source ID.');
 
       setState((prev) => ({
         ...prev,
@@ -570,7 +520,7 @@ export default function HomeScreen() {
     setIsTestingConnection(true);
     setState((prev) => ({ ...prev, isConnecting: true }));
     try {
-      const rttMs = await WebSocketStreamService.testConnection(connection);
+      const rttMs = await UltraLowLatencyStreamService.testConnection(connection);
       Alert.alert('Connection Test', `OBS responded in ${rttMs.toFixed(1)} ms round-trip time.`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -595,11 +545,9 @@ export default function HomeScreen() {
       <StreamingScreen
         connection={connection}
         state={state}
-        ultraLowLatency={ultraLowLatency}
         phoneIp={ipAddress}
         onStop={handleStopStream}
         onToggleMute={toggleMute}
-        onToggleUltraLowLatency={setUltraLowLatency}
         onUpdateAudioSource={updateAudioSource}
         audioSource={audioSource}
       />
@@ -694,29 +642,23 @@ export default function HomeScreen() {
 
       <View style={styles.card}>
         <View style={styles.toggleRow}>
-          <Text style={styles.sectionTitle}>Ultra-Low Latency</Text>
-          <Switch
-            value={ultraLowLatency}
-            onValueChange={setUltraLowLatency}
-            disabled={state.isStreaming || state.isConnecting || state.isStopping}
-            thumbColor={ultraLowLatency ? '#30d158' : '#8e93a0'}
-            trackColor={{ false: '#212833', true: '#1a3d2e' }}
-          />
+          <Text style={styles.sectionTitle}>Transport</Text>
         </View>
         <Text style={styles.helpText}>
-          {ultraLowLatency ? 'Native audio capture path' : 'Standard JavaScript audio bridge'}
+          Native audio capture path — microphone audio is sent to OBS
+          immediately once connected.
         </Text>
       </View>
 
       <View style={styles.controls}>
         <TouchableOpacity
           style={[styles.button, state.isStreaming ? styles.buttonLive : styles.buttonIdle, state.isConnecting && styles.buttonConnecting]}
-          onPress={toggleStream}
+          onPress={toggleConnection}
           disabled={state.isStopping || isTestingConnection}
         >
           {(state.isConnecting || state.isStopping) && <ActivityIndicator size="small" color="#fff" style={styles.buttonSpinner} />}
           <Text style={styles.buttonText}>
-            {state.isStopping ? 'STOPPING…' : state.isConnecting ? 'CANCEL CONNECTION' : state.isStreaming ? 'STOP STREAMING' : 'START STREAMING'}
+            {state.isStopping ? 'DISCONNECTING…' : state.isConnecting ? 'CANCEL' : state.isStreaming ? 'DISCONNECT' : 'CONNECT'}
           </Text>
         </TouchableOpacity>
 
@@ -798,13 +740,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 12,
   },
-  statusBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
-  },
   statusConnected: {
     backgroundColor: '#1a3d2e',
     borderWidth: 1,
@@ -819,11 +754,6 @@ const styles = StyleSheet.create({
     backgroundColor: '#3d1a1a',
     borderWidth: 1,
     borderColor: '#ff453a',
-  },
-  statusText: {
-    fontSize: 12,
-    fontWeight: '700',
-    letterSpacing: 0.5,
   },
   infoRow: {
     flexDirection: 'row',
@@ -843,21 +773,12 @@ const styles = StyleSheet.create({
     color: '#c9d1d9',
     fontFamily: 'monospace',
   },
-  sectionHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
   sectionTitle: {
     fontSize: 12,
     fontWeight: '700',
     color: '#8e93a0',
     textTransform: 'uppercase',
     letterSpacing: 1,
-  },
-  smallSpinner: {
-    marginTop: 8,
   },
   inputs: {
     flexDirection: 'row',

@@ -1,6 +1,7 @@
 /**
- * StreamingScreen.tsx — ojowaPTM active streaming screen.
- * Shows real-time meters, OBS round-trip time, and stop/mute controls.
+ * StreamingScreen.tsx — ojowaPTM connected screen.
+ * Shows real-time meters, OBS round-trip time, and disconnect/mute controls.
+ * Shown while connected; audio is already flowing to OBS.
  */
 
 import React, { useEffect, useCallback, useState } from 'react';
@@ -9,7 +10,6 @@ import {
   Text,
   View,
   TouchableOpacity,
-  Switch,
   ScrollView,
   StatusBar,
 } from 'react-native';
@@ -20,11 +20,9 @@ import { monotonicNowMs } from '../services/ObsProtocol';
 type StreamingScreenProps = {
   connection: ObsConnection;
   state: StreamState;
-  ultraLowLatency: boolean;
   phoneIp: string;
   onStop: () => void;
   onToggleMute: () => void;
-  onToggleUltraLowLatency: (value: boolean) => void;
   onUpdateAudioSource: (source: AudioSource) => void;
   audioSource: AudioSource;
 };
@@ -34,11 +32,9 @@ const RTT_STALE_AFTER_MS = 2000;
 export default function StreamingScreen({
   connection,
   state,
-  ultraLowLatency,
   phoneIp,
   onStop,
   onToggleMute,
-  onToggleUltraLowLatency,
   onUpdateAudioSource,
   audioSource,
 }: StreamingScreenProps) {
@@ -68,7 +64,7 @@ export default function StreamingScreen({
       {/* Header */}
       <View style={styles.header}>
         <Text style={styles.title}>ojowaPTM</Text>
-        <Text style={styles.subtitle}>Streaming to OBS</Text>
+        <Text style={styles.subtitle}>Connected to OBS</Text>
       </View>
 
       {/* Connection Status */}
@@ -78,7 +74,7 @@ export default function StreamingScreen({
           <View style={[styles.statusBadge, state.isConnected ? styles.statusStreaming : styles.statusConnecting]}>
             <Text style={styles.statusText}>
               {state.isConnected
-                ? 'STREAMING'
+                ? 'LIVE'
                 : state.isReconnecting
                   ? `RECONNECTING ${state.retryAttempt ?? 0}/${state.retryLimit}`
                   : 'DISCONNECTED'}
@@ -88,6 +84,10 @@ export default function StreamingScreen({
         <View style={styles.infoRow}>
           <Text style={styles.infoLabel}>OBS PC</Text>
           <Text style={styles.infoValue}>{connection.host}:{connection.port}</Text>
+        </View>
+        <View style={styles.infoRow}>
+          <Text style={styles.infoLabel}>Source ID</Text>
+          <Text style={styles.infoValue}>{connection.sourceId}</Text>
         </View>
         <View style={styles.infoRow}>
           <Text style={styles.infoLabel}>Your Phone IP</Text>
@@ -102,7 +102,7 @@ export default function StreamingScreen({
           onPress={handleStop}
           disabled={state.isStopping}
         >
-          <Text style={styles.buttonText}>STOP STREAMING</Text>
+          <Text style={styles.buttonText}>DISCONNECT</Text>
         </TouchableOpacity>
 
         <TouchableOpacity
@@ -166,26 +166,7 @@ export default function StreamingScreen({
           <Text style={styles.infoValue}>{state.metrics.phoneDroppedPackets ?? '—'}</Text>
         </View>
         <Text style={styles.helpText}>
-          {ultraLowLatency
-            ? 'OBS receive queue depth and dropped packets are shown in the plugin source properties.'
-            : 'Phone queue metrics require Ultra-Low Latency mode. OBS queue depth and drops are shown in the plugin source properties.'}
-        </Text>
-      </View>
-
-      {/* Settings while streaming */}
-      <View style={styles.card}>
-        <View style={styles.toggleRow}>
-          <Text style={styles.sectionTitle}>Ultra-Low Latency</Text>
-          <Switch
-            value={ultraLowLatency}
-            onValueChange={onToggleUltraLowLatency}
-            disabled={true}
-            thumbColor={ultraLowLatency ? '#30d158' : '#8e93a0'}
-            trackColor={{ false: '#212833', true: '#1a3d2e' }}
-          />
-        </View>
-        <Text style={styles.helpText}>
-          {ultraLowLatency ? 'Native audio capture path' : 'Standard JavaScript audio bridge'}
+          OBS receive queue depth and dropped packets are shown in the plugin source properties.
         </Text>
       </View>
 
@@ -382,11 +363,6 @@ const styles = StyleSheet.create({
     color: '#8e93a0',
     textTransform: 'uppercase',
     letterSpacing: 1,
-  },
-  toggleRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
   },
   helpText: {
     fontSize: 11,

@@ -131,7 +131,8 @@ This measures **OBS round-trip time** (send → plugin validation → queue → 
 |-------|------|----------|
 | Protocol definitions | `obs-plugin/include/ojowaptm/protocol.hpp` | C++ |
 | Encode/decode + ACK tracker | `src/services/ObsProtocol.ts` | TypeScript |
-| WebSocket client + RTT | `src/services/WebSocketStreamService.ts` | TypeScript |
+| Transport facade + RTT | `src/services/UltraLowLatencyStreamService.ts` | TypeScript |
 | Native WebSocket + ACK | `android/.../UltraLowLatencyAudioModule.java` | Java |
-| WebSocket server + ACK | `obs-plugin/src/audio_websocket_server.cpp` | C++ |
+| WebSocket server + ACK + source routing | `obs-plugin/src/audio_websocket_server.cpp` | C++ |
+| Shared single-port server | `obs-plugin/src/audio_server_manager.cpp` | C++ |
 | OBS render + jitter buffer | `obs-plugin/src/ojowaPTM-audio-source.cpp` | C++ |

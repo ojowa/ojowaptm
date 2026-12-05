@@ -1,4 +1,11 @@
-# Mobile-to-OBS End-to-End Audit
+# Mobile-to-OBS End-to-End Audit (HISTORICAL)
+
+> **⚠️ This document is historical.** It audits an earlier version of the code
+> with **two audio paths** (standard JS bridge + ultra-low-latency) and six
+> audio source options. The app now has **one native path**
+> (`UltraLowLatencyStreamService` + `UltraLowLatencyAudioModule`) and two audio
+> source options (`mic`, `jack`). Findings below are retained as a record of
+> past remediation; do not use this document to describe the current code.
 
 **Date:** 2026-12-02
 **Scope:** Android mobile audio capture, connection, transport, OBS plugin ingestion and rendering, mobile UI state, and latency reporting.

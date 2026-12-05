@@ -14,11 +14,9 @@ ojowaPTM/
 ├── src/                     # React Native TypeScript source
 │   ├── App.tsx              # App root + error boundary
 │   ├── types.ts             # Shared types & constants
-│   ├── services/            # Audio, WebSocket, protocol
-│   │   ├── AudioCaptureService.ts
+│   ├── services/            # Audio transport & protocol
 │   │   ├── ObsProtocol.ts
 │   │   ├── UltraLowLatencyStreamService.ts
-│   │   ├── WebSocketStreamService.ts
 │   │   └── __tests__/       # Jest test suites
 │   ├── screens/             # HomeScreen, StreamingScreen
 │   ├── styles/              # Design tokens (common.ts)
@@ -232,10 +230,8 @@ verification only.
 | Test File | Coverage |
 |-----------|----------|
 | `ObsProtocol.test.ts` | Golden bytes, fragmentation, malformed frames, duplicate/unknown ACKs, fake-clock RTT |
-| `WebSocketStreamService.test.ts` | Connect, test connection, backpressure, reconnect, ACK matching |
 | `UltraLowLatencyStreamService.test.ts` | Native lifecycle, retry, error classification |
-| `AudioCaptureService.test.ts` | Start/stop, source change, error handling |
-| `AudioCaptureLifecycle.test.ts` | Serialized lifecycle, concurrent operations |
+| `Logger.test.ts` | Logger formatting and levels |
 
 ### OBS Plugin (CTest)
 

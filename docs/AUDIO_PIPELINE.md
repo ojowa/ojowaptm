@@ -14,12 +14,12 @@ Android microphone
   → OBS audio render callback
 ```
 
-The standard React Native path sends through the global WebSocket API. The
-ultra-low-latency path captures and sends natively with OkHttp. Both negotiate
-the same `ojowaptm-audio-v1` subprotocol and use
+The phone captures and sends natively with OkHttp, negotiating the
+`ojowaptm-audio-v1` subprotocol and using
 `ws://<OBS-host>:4455/audio?source=<source_id>` by default (source ID defaults
 to `1` when omitted). Network failures retry up to 10 consecutive times with a
 capped increasing delay; a successful reconnection resets the retry budget.
+Connecting starts microphone capture and audio transmission immediately.
 
 ## WebSocket Audio Contract
 
@@ -76,14 +76,13 @@ properties; the app can use the manually configured port.
 
 | Path | Responsibility |
 |---|---|
-| `src/services/AudioCaptureService.ts` | Standard mobile audio bridge and PCM conversion |
-| `src/services/WebSocketStreamService.ts` | Standard WebSocket client, reconnects, backpressure, ACK RTT |
-| `src/services/UltraLowLatencyStreamService.ts` | Mobile native capture lifecycle, reconnects, and transport metrics |
+| `src/services/UltraLowLatencyStreamService.ts` | Mobile native capture lifecycle, reconnects, connection test, and transport metrics |
 | `android/app/src/main/java/com/ojowacam/ojowaPTM/UltraLowLatencyAudioModule.java` | Native AudioRecord, reconnecting OkHttp transport, and packet metrics |
 | `src/services/ObsProtocol.ts` | Shared TypeScript message encoding and ACK tracking |
 | `obs-plugin/include/ojowaptm/protocol.hpp` | C++ message validation and ACK encoding |
-| `obs-plugin/src/audio_websocket_server.cpp` | Plugin WebSocket endpoint and client lifecycle |
-| `obs-plugin/src/ojowaPTM-audio-source.cpp` | OBS source, WebSocket server, jitter-buffer ingestion, rendering |
+| `obs-plugin/src/audio_websocket_server.cpp` | Plugin WebSocket endpoint, source-ID routing, and client lifecycle |
+| `obs-plugin/src/audio_server_manager.cpp` | Shared single-port WebSocket server for all ojowaptm sources |
+| `obs-plugin/src/ojowaPTM-audio-source.cpp` | OBS source, jitter-buffer ingestion, rendering |
 
 ## Build and Tests
 
