@@ -568,36 +568,10 @@ static obs_properties_t *ojowaptm_audio_properties(void *data) {
     UNUSED_PARAMETER(data);
     obs_properties_t *props = obs_properties_create();
 
-    // --- Connection info (enter these on the phone app) ---
     obs_properties_add_text(props, "obs_pc_ip", "OBS PC IP Address", OBS_TEXT_INFO);
-    obs_properties_add_text(
-        props, "ip_hint",
-        "Enter this IP and the WebSocket port below in the ojowaPTM phone app.",
-        OBS_TEXT_INFO);
-
     obs_properties_add_int(props, "listen_port", "WebSocket Listen Port", 1024, 65535, 1);
-    obs_properties_add_text(
-        props, "port_hint",
-        "Port 4455 can conflict with OBS's built-in WebSocket server. If the "
-        "listener cannot bind, change this port and use the same port in the "
-        "phone app.",
-        OBS_TEXT_INFO);
-
-    // --- Listener status ---
-    obs_properties_add_text(props, "listener_status", "Listener Status", OBS_TEXT_INFO);
-    obs_properties_add_text(props, "bound_port", "Active Port", OBS_TEXT_INFO);
-    obs_properties_add_text(props, "listener_error", "Listener Error", OBS_TEXT_INFO);
-
-    // --- Connection status ---
-    obs_properties_add_text(props, "connection_status", "Connection Status",
-                            OBS_TEXT_INFO);
-    obs_properties_add_text(props, "connected_ip", "Connected Phone IP",
-                            OBS_TEXT_INFO);
-
-    // --- Audio metrics ---
-    obs_properties_add_text(props, "queue_depth_ms", "Audio Queue (ms)", OBS_TEXT_INFO);
-    obs_properties_add_text(props, "queue_age_ms", "Oldest Audio (ms)", OBS_TEXT_INFO);
-    obs_properties_add_text(props, "dropped_frames", "Dropped Packets", OBS_TEXT_INFO);
+    obs_properties_add_text(props, "connection_status", "Connection Status", OBS_TEXT_INFO);
+    obs_properties_add_text(props, "connected_ip", "Connected Phone IP", OBS_TEXT_INFO);
     obs_properties_add_text(props, "audio_status", "Audio Status", OBS_TEXT_INFO);
 
     return props;

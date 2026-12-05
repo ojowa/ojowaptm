@@ -189,18 +189,10 @@ bool run(uint16_t port, const KeepRunning& keep_running,
 | Property | Type | Description |
 |----------|------|-------------|
 | `obs_pc_ip` | Text (info) | OBS PC local IP address — enter this on the phone app |
-| `ip_hint` | Text (info) | Hint to enter IP and port in the phone app |
 | `listen_port` | Int (1024–65535) | WebSocket listen port (default 4455) |
-| `port_hint` | Text (info) | Warning about port 4455 conflict with OBS built-in WebSocket |
-| `listener_status` | Text (info) | Starting / Listening / Error / Stopped |
-| `bound_port` | Text (info) | Actual bound port ("Active Port") |
-| `listener_error` | Text (info) | Bind/protocol error details |
 | `connection_status` | Text (info) | Disconnected / Connected / Protocol error |
 | `connected_ip` | Text (info) | Connected phone IP |
-| `queue_depth_ms` | Text (info) | Jitter buffer depth (ms) |
-| `queue_age_ms` | Text (info) | Oldest frame age (ms) |
-| `dropped_frames` | Text (info) | Dropped packet count |
-| `audio_status` | Text (info) | Waiting / Silent / Rendered + RMS levels |
+| `audio_status` | Text (info) | Waiting / Silent / Rendered + RMS levels / Hidden |
 
 ### No UDP Discovery
 
