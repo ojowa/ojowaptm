@@ -152,7 +152,9 @@ static void update_source_properties(ojowaptm_audio_data *data,
     update->queue_depth_ms = data->audio_buffer.depth_ms();
     update->queue_age_ms = data->audio_buffer.age_ms();
     update->dropped_frames = data->audio_buffer.dropped_frames();
-    if (data->unsupported_obs_format.load()) {
+    if (!obs_source_showing(data->source)) {
+        update->audio_status = "Hidden";
+    } else if (data->unsupported_obs_format.load()) {
         update->audio_status =
             "OBS output must be 48 kHz and have at most 8 channels";
     } else if (!data->has_audio_frames.load()) {
@@ -504,6 +506,8 @@ static bool ojowaptm_audio_render(void *data, uint64_t *ts_out,
                                    size_t sample_rate) {
     auto *d = static_cast<ojowaptm_audio_data *>(data);
     if (!d->running.load())
+        return false;
+    if (!obs_source_showing(d->source))
         return false;
     if (channels == 0 || channels > MAX_AUDIO_CHANNELS ||
         sample_rate != ojowaptm::kSampleRate) {
