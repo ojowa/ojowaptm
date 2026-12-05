@@ -43,6 +43,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstring>
 #include <cstdint>
 #include <memory>
@@ -203,6 +204,15 @@ static bool enqueue_audio_message(ojowaptm_audio_data *data,
     return true;
 }
 
+static bool is_address_in_use(const std::string &error) {
+    std::string lower = error;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return lower.find("address already in use") != std::string::npos ||
+           lower.find("addrinuse") != std::string::npos ||
+           lower.find("only one usage") != std::string::npos;
+}
+
 static void *net_thread_proc(void *param);
 static std::string get_local_ip();
 
@@ -211,20 +221,21 @@ static void *net_thread_proc(void *param) {
 
     while (data->running.load()) {
         const uint16_t requested_port = data->listen_port.load();
+        uint16_t current_port = requested_port;
         data->bound_listen_port.store(0);
-        update_source_properties(data, "Starting", "Disconnected", "", "");
+        update_source_properties(data, "Starting", "Starting", "", "");
         blog(LOG_INFO, "ojowaPTM: starting WebSocket listener on port %u",
              requested_port);
 
         std::string connected_ip;
         std::string protocol_error;
         ojowaptm::AudioWebSocketServer::Callbacks callbacks;
-        callbacks.on_listening = [data, requested_port]() {
-            data->bound_listen_port.store(requested_port);
+        callbacks.on_listening = [data, &current_port]() {
+            data->bound_listen_port.store(current_port);
             const std::string local_ip = get_local_ip();
             blog(LOG_INFO, "ojowaPTM: WebSocket listening on %u; OBS PC IP: %s",
-                 requested_port, local_ip.c_str());
-            update_source_properties(data, "Listening", "Disconnected", "", "");
+                 current_port, local_ip.c_str());
+            update_source_properties(data, "Listening", "Listening", "", "");
         };
         callbacks.on_audio_message = [data](
             uint32_t sequence, const uint8_t *pcm, std::size_t pcm_size,
@@ -258,10 +269,10 @@ static void *net_thread_proc(void *param) {
             data->output_rms_level.store(0.0f);
             update_source_properties(
                 data, "Listening",
-                protocol_error.empty() ? "Disconnected" : "Protocol error",
+                protocol_error.empty() ? "Listening" :
+                    "Protocol error: " + protocol_error,
                 !protocol_error.empty() ? ip : "",
-                protocol_error.empty() ? "" :
-                    "Invalid WebSocket audio message: " + protocol_error);
+                "");
             connected_ip.clear();
             blog(LOG_INFO, "ojowaPTM: WebSocket client disconnected");
         };
@@ -269,29 +280,47 @@ static void *net_thread_proc(void *param) {
             const std::string &error) {
             protocol_error = error;
             update_source_properties(
-                data, "Listening", "Protocol error", connected_ip,
-                "Invalid WebSocket audio message: " + error);
+                data, "Listening", "Protocol error: " + error, connected_ip, "");
         };
         callbacks.on_metrics = [data, &connected_ip, &protocol_error]() {
             update_source_properties(
                 data, "Listening",
-                !protocol_error.empty() ? "Protocol error" :
-                    (data->client_connected.load() ? "Connected" : "Disconnected"),
-                connected_ip,
-                protocol_error.empty() ? "" :
-                    "Invalid WebSocket audio message: " + protocol_error);
+                !protocol_error.empty() ? "Protocol error: " + protocol_error :
+                    (data->client_connected.load() ? "Connected" : "Listening"),
+                connected_ip, "");
         };
 
-        ojowaptm::AudioWebSocketServer server;
+        // Try to start the WebSocket server, scanning for a free port if the
+        // requested port is already in use (e.g. by another ojowaptm source).
+        bool ran = false;
         std::string listener_error;
-        const bool ran = server.run(
-            requested_port,
-            [data, requested_port]() {
-                return data->running.load() &&
-                    data->listen_port.load() == requested_port;
-            },
-            callbacks,
-            listener_error);
+        constexpr uint16_t kMaxPortScan = 100;
+
+        while (data->running.load()) {
+            ojowaptm::AudioWebSocketServer server;
+            listener_error.clear();
+            ran = server.run(
+                current_port,
+                [data, requested_port]() {
+                    return data->running.load() &&
+                        data->listen_port.load() == requested_port;
+                },
+                callbacks,
+                listener_error);
+
+            if (ran)
+                break;
+            if (!is_address_in_use(listener_error))
+                break;
+            if (current_port - requested_port >= kMaxPortScan)
+                break;
+            if (current_port >= 65535)
+                break;
+
+            blog(LOG_INFO, "ojowaPTM: port %u in use, trying %u",
+                 current_port, static_cast<uint16_t>(current_port + 1));
+            ++current_port;
+        }
 
         data->bound_listen_port.store(0);
         if (!data->running.load())
@@ -304,21 +333,20 @@ static void *net_thread_proc(void *param) {
                 listener_error = "WebSocket listener could not start";
             blog(LOG_ERROR, "ojowaPTM: WebSocket listener failed: %s",
                  listener_error.c_str());
-            update_source_properties(data, "Error", "Disconnected", "",
-                                     "Could not bind WebSocket listener: " +
-                                         listener_error);
+            update_source_properties(data, "Error",
+                                     "Error: " + listener_error, "", "");
             std::this_thread::sleep_for(500ms);
         } else {
             listener_error = "WebSocket listener stopped unexpectedly";
             blog(LOG_WARNING, "ojowaPTM: %s", listener_error.c_str());
-            update_source_properties(data, "Error", "Disconnected", "",
-                                     listener_error);
+            update_source_properties(data, "Error",
+                                     "Error: " + listener_error, "", "");
             std::this_thread::sleep_for(500ms);
         }
     }
 
     data->bound_listen_port.store(0);
-    update_source_properties(data, "Stopped", "Disconnected", "", "");
+    update_source_properties(data, "Stopped", "Stopped", "", "");
     return nullptr;
 }
 
@@ -471,7 +499,7 @@ static void *ojowaptm_audio_create(obs_data_t *settings, obs_source_t *source) {
     std::string local_ip = get_local_ip();
     obs_data_set_string(settings, "obs_pc_ip", local_ip.c_str());
     obs_data_set_string(settings, "listener_status", "Starting");
-    obs_data_set_string(settings, "connection_status", "Disconnected");
+    obs_data_set_string(settings, "connection_status", "Starting");
     obs_data_set_string(settings, "connected_ip", "");
     obs_data_set_string(settings, "listener_error", "");
     obs_data_set_string(settings, "bound_port", "0");
@@ -570,6 +598,7 @@ static obs_properties_t *ojowaptm_audio_properties(void *data) {
 
     obs_properties_add_text(props, "obs_pc_ip", "OBS PC IP Address", OBS_TEXT_INFO);
     obs_properties_add_int(props, "listen_port", "WebSocket Listen Port", 1024, 65535, 1);
+    obs_properties_add_text(props, "bound_port", "Active Port", OBS_TEXT_INFO);
     obs_properties_add_text(props, "connection_status", "Connection Status", OBS_TEXT_INFO);
     obs_properties_add_text(props, "connected_ip", "Connected Phone IP", OBS_TEXT_INFO);
     obs_properties_add_text(props, "audio_status", "Audio Status", OBS_TEXT_INFO);

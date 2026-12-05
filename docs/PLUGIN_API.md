@@ -190,9 +190,22 @@ bool run(uint16_t port, const KeepRunning& keep_running,
 |----------|------|-------------|
 | `obs_pc_ip` | Text (info) | OBS PC local IP address — enter this on the phone app |
 | `listen_port` | Int (1024–65535) | WebSocket listen port (default 4455) |
-| `connection_status` | Text (info) | Disconnected / Connected / Protocol error |
+| `bound_port` | Text (info) | Actual bound port ("Active Port") — may differ if auto-assigned |
+| `connection_status` | Text (info) | Starting / Listening / Connected / Protocol error / Error / Stopped |
 | `connected_ip` | Text (info) | Connected phone IP |
 | `audio_status` | Text (info) | Waiting / Silent / Rendered + RMS levels / Hidden |
+
+### Multi-Source Support
+
+Multiple ojowaptm sources can coexist in OBS. Each source instance has:
+
+- Its own `ojowaptm_audio_data` with a dedicated `PcmJitterBuffer`
+- Its own `net_thread` running an independent `AudioWebSocketServer`
+- Its own per-server `client_reserved` flag (one phone client per source)
+
+When a source starts and its configured port is already in use, it scans
+up to 100 consecutive ports to find a free one. The actual port is reported
+in `bound_port`.
 
 ### No UDP Discovery
 
