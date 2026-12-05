@@ -56,7 +56,7 @@ OBS_DECLARE_MODULE()
 
 static const uint16_t DEFAULT_OBS_PORT = 4455;
 static const char *OBS_SOURCE_ID = "ojowaptm_audio_source";
-static const char *OBS_SOURCE_NAME = "ojowaPTM Microphone";
+static const char *OBS_SOURCE_NAME = "ojowaptm";
 
 using namespace std::chrono_literals;
 
@@ -630,6 +630,6 @@ void obs_module_unload(void) {
 }
 
 const char *obs_module_name(void) {
-    return "ojowaPTM Microphone";
+    return "ojowaptm";
 }
 

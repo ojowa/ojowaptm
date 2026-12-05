@@ -181,7 +181,7 @@ bool run(uint16_t port, const KeepRunning& keep_running,
 ## OBS Source (`src/ojowaPTM-audio-source.cpp`)
 
 **Source ID:** `ojowaptm_audio_source`  
-**Source Name:** `ojowaPTM Microphone`  
+**Source Name:** `ojowaptm`  
 **Type:** `OBS_SOURCE_TYPE_INPUT` with `OBS_SOURCE_AUDIO` output flag
 
 ### Source Properties (OBS UI)

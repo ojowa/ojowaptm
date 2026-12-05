@@ -134,7 +134,7 @@ connection can therefore happen before the listener exists.
 **Evidence:** [README setup steps](./../README.md#usage), [OBS source creation and listener startup](./../obs-plugin/src/ojowaPTM-audio-source.cpp), [module registration](./../obs-plugin/src/ojowaPTM-audio-source.cpp).
 
 **Recommendation:** Either start the listener independently of an OBS source
-instance, or make the required order explicit: add the `ojowaPTM Microphone`
+instance, or make the required order explicit: add the `ojowaptm`
 source in OBS first, then scan/connect from the phone.
 
 #### P1 — OBS audio rendering channel mapping not live-tested

@@ -249,7 +249,7 @@ jobs:
                (enable "Install from unknown sources" if needed).
             2. Connect phone and PC to the same WiFi.
             3. Open the app, enter your OBS PC IP address, and tap START STREAMING.
-            4. In OBS, add "ojowaPTM Microphone" as an audio source.
+            4. In OBS, add "ojowaptm" as an audio source.
 
             Google Play publishing uses `ojowaptm-release.aab`.
 

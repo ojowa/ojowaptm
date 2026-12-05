@@ -39,7 +39,7 @@ npm start
 ### Usage
 1. Connect your phone and PC to the same WiFi network.
 2. Find your phone's IP address shown on the app screen.
-3. In OBS, add the **ojowaPTM Microphone** audio source. The plugin starts its
+3. In OBS, add the **ojowaptm** audio source. The plugin starts its
    WebSocket listener when this source instance is created.
 4. In the app, enter the **OBS PC IP address** and active port
    shown in the OBS source properties (default `4455`).
@@ -83,7 +83,7 @@ cmake --build .
 ```
 
 Copy the resulting `ojowaPTM-obs.dll` (Windows) or `.so` (Linux) to the OBS
-plugin directory, restart OBS, and add "ojowaPTM Microphone" as an audio
+plugin directory, restart OBS, and add "ojowaptm" as an audio
 source. The WebSocket listener is active while that source instance exists.
 
 ## Checks and Android release signing

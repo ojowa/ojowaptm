@@ -442,7 +442,7 @@ jobs:
             1. Download `ojowaptm-obs-plugin-setup.msi`
             2. Run the installer
             3. Restart OBS Studio
-            4. Add "ojowaPTM Microphone" as an audio source in OBS
+            4. Add "ojowaptm" as an audio source in OBS
 
             ### Protocol
             The plugin listens for the `ojowaptm-audio-v1` WebSocket subprotocol on port 4455 by default. Audio uses binary messages with a little-endian sequence number followed by mono s16le PCM. UDP discovery remains on port 8766.

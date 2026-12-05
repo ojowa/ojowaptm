@@ -1,6 +1,6 @@
 # ojowaPTM OBS Source Properties Reference
 
-When you add the **ojowaPTM Microphone** audio source in OBS Studio, its
+When you add the **ojowaptm** audio source in OBS Studio, its
 properties dialog exposes the following fields. These reflect the plugin's
 actual runtime state, not merely the configured values.
 
