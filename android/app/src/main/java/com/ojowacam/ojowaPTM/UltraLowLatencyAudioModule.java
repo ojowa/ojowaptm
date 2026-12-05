@@ -78,6 +78,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     private volatile int selectedAudioSource = MediaRecorder.AudioSource.MIC;
     private volatile String serverHost = "";
     private volatile int serverPort = 4455;
+    private volatile int sourceId = 1;
 
     private static final class AudioPacket {
         final int sequence;
@@ -133,10 +134,12 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void setServer(String host, int port) {
+    public void setServer(String host, int port, int sourceId) {
         serverHost = host == null ? "" : host.trim();
         serverPort = port;
-        Log.i(TAG, "Server set to " + serverHost + ":" + serverPort);
+        this.sourceId = sourceId < 1 ? 1 : sourceId;
+        Log.i(TAG, "Server set to " + serverHost + ":" + serverPort +
+            " source=" + this.sourceId);
     }
 
     @ReactMethod
@@ -293,7 +296,8 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             ? "[" + serverHost + "]"
             : serverHost;
         Request request = new Request.Builder()
-            .url("ws://" + host + ":" + serverPort + WEBSOCKET_PATH)
+            .url("ws://" + host + ":" + serverPort + WEBSOCKET_PATH +
+                "?source=" + sourceId)
             .addHeader("Sec-WebSocket-Protocol", WEBSOCKET_SUBPROTOCOL)
             .build();
 
@@ -558,7 +562,8 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
                 ? "[" + host.trim() + "]"
                 : host.trim();
             Request request = new Request.Builder()
-                .url("ws://" + requestHost + ":" + port + WEBSOCKET_PATH)
+                .url("ws://" + requestHost + ":" + port + WEBSOCKET_PATH +
+                    "?source=" + sourceId)
                 .addHeader("Sec-WebSocket-Protocol", WEBSOCKET_SUBPROTOCOL)
                 .build();
             WebSocket testSocket = WEB_SOCKET_CLIENT.newWebSocket(

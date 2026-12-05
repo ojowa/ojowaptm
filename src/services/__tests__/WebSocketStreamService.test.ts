@@ -69,7 +69,7 @@ Object.defineProperty(globalThis, 'WebSocket', {
   value: FakeWebSocket,
 });
 
-const connection: ObsConnection = { host: '192.168.1.10', port: 4455 };
+const connection: ObsConnection = { host: '192.168.1.10', port: 4455, sourceId: 1 };
 const sockets = FakeWebSocket.instances;
 
 describe('WebSocketStreamService retry lifecycle', () => {
@@ -86,7 +86,7 @@ describe('WebSocketStreamService retry lifecycle', () => {
 
   it('uses the audio endpoint and requires the versioned subprotocol', async () => {
     const connected = WebSocketStreamService.connect(connection, jest.fn());
-    expect(sockets[0].url).toBe('ws://192.168.1.10:4455/audio');
+    expect(sockets[0].url).toBe('ws://192.168.1.10:4455/audio?source=1');
     expect(sockets[0].protocols).toBe(AUDIO_WEBSOCKET_SUBPROTOCOL);
 
     sockets[0].triggerOpen();
@@ -213,7 +213,7 @@ describe('WebSocketStreamService retry lifecycle', () => {
 
     const newStateChanges = jest.fn();
     const newConnection = WebSocketStreamService.connect(
-      { host: '192.168.1.11', port: 4455 },
+      { host: '192.168.1.11', port: 4455, sourceId: 1 },
       newStateChanges
     );
     const newSocket = sockets[1];
@@ -238,7 +238,7 @@ describe('WebSocketStreamService retry lifecycle', () => {
     sockets[0].triggerMessage(acknowledgement);
 
     await expect(test).resolves.toBeGreaterThanOrEqual(0);
-    expect(sockets[0].url).toBe('ws://192.168.1.10:4455/audio');
+    expect(sockets[0].url).toBe('ws://192.168.1.10:4455/audio?source=1');
   });
 
   it('rejects a test connection that does not negotiate the required protocol', async () => {

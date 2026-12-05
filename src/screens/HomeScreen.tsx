@@ -123,6 +123,7 @@ export default function HomeScreen() {
   const [connection, setConnection] = useState<ObsConnection>({
     host: '',
     port: DEFAULT_OBS_PORT,
+    sourceId: 1,
   });
   const [state, setState] = useState<StreamState>({
     isConnected: false,
@@ -312,6 +313,12 @@ export default function HomeScreen() {
     const p = parseInt(text, 10) || DEFAULT_OBS_PORT;
     const port = Math.min(Math.max(p, 1024), 65535);
     setConnection((prev) => ({ ...prev, port }));
+  };
+
+  const updateSourceId = (text: string) => {
+    const p = parseInt(text, 10) || 1;
+    const sourceId = Math.min(Math.max(p, 1), 65535);
+    setConnection((prev) => ({ ...prev, sourceId }));
   };
 
   const updateAudioSource = async (source: AudioSource) => {
@@ -649,13 +656,21 @@ export default function HomeScreen() {
             keyboardType="numeric"
             editable={!state.isConnecting && !state.isStopping}
           />
+          <TextInput
+            style={[styles.input, styles.inputPort]}
+            placeholder="Source ID"
+            value={String(connection.sourceId)}
+            onChangeText={updateSourceId}
+            keyboardType="numeric"
+            editable={!state.isConnecting && !state.isStopping}
+          />
           <TouchableOpacity style={styles.testButton} onPress={testConnection} disabled={state.isConnecting}>
             <Text style={styles.testButtonText}>Test</Text>
           </TouchableOpacity>
         </View>
         <Text style={styles.helpText}>
-          Enter the OBS PC IP address and WebSocket port shown in the ojowaPTM
-          Microphone source properties in OBS. There is no auto-discovery.
+          Enter the OBS PC IP address, WebSocket port, and Source ID shown in
+          the ojowaptm source properties in OBS. Each source has its own ID.
         </Text>
       </View>
 

@@ -12,14 +12,15 @@ OBS source owns audio buffering, status, and rendering.
 ## Runtime Architecture
 
 ```text
-Android app
-  └─ ws://<OBS-host>:4455/audio
-       subprotocol: ojowaptm-audio-v1
-       binary PCM messages and binary sequence ACKs
-          ↓
-obs-plugin/src/audio_websocket_server.cpp
-  ├─ one-client policy, endpoint and subprotocol validation
-  ├─ bounded WebSocket message size, close/error handling
+Android app (source=1)     Android app (source=2)
+  └─ ws://host:4455/audio?source=1    └─ ws://host:4455/audio?source=2
+       subprotocol: ojowaptm-audio-v1      subprotocol: ojowaptm-audio-v1
+       binary PCM messages and ACKs        binary PCM messages and ACKs
+          ↓                                    ↓
+obs-plugin/src/audio_server_manager.cpp   ← module-level singleton
+  ├─ one shared AudioWebSocketServer on a single port
+  ├─ routes each connection to the correct source by source ID
+  ├─ per-source one-client policy, subprotocol validation
   └─ audio callback → PcmJitterBuffer → OBS audio render callback
 ```
 
@@ -32,12 +33,16 @@ versioning is negotiated with the `ojowaptm-audio-v1` subprotocol. WebSocket
 ping/pong frames provide transport keepalive; matching audio ACKs are used for
 round-trip timing.
 
-The plugin accepts one audio client at a time and only upgrades `/audio`
-requests offering the expected subprotocol. It closes malformed, text, oversized,
-or rejected messages with a protocol error. An idle client is closed after ten
-seconds. The default WebSocket port is 4455. Because
+The plugin accepts one audio client at a time per source and only upgrades
+`/audio` requests offering the expected subprotocol. The source ID is specified
+via the `?source=<id>` query parameter (defaults to `1`). Each source has its
+own jitter buffer and render callback, but all sources share a single WebSocket
+server on one port. It closes malformed, text, oversized, or rejected messages
+with a protocol error. An idle client is closed after ten seconds. The default
+WebSocket port is 4455. Because
 4455 is also commonly used by OBS's built-in WebSocket server, bind failures
-are surfaced in the source properties and the port can be changed there.
+are surfaced in the source properties and the port can be changed there. When
+the port is in use, the server scans up to 100 ports to find a free one.
 
 ## Plugin Layout
 

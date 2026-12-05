@@ -76,6 +76,7 @@ include_directories(
 add_library(ojowaPTM-obs MODULE
     src/ojowaPTM-audio-source.cpp
     src/audio_websocket_server.cpp
+    src/audio_server_manager.cpp
 )
 
 target_include_directories(ojowaPTM-obs PRIVATE

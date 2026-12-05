@@ -189,7 +189,8 @@ bool run(uint16_t port, const KeepRunning& keep_running,
 | Property | Type | Description |
 |----------|------|-------------|
 | `obs_pc_ip` | Text (info) | OBS PC local IP address — enter this on the phone app |
-| `listen_port` | Int (1024–65535) | WebSocket listen port (default 4455) |
+| `listen_port` | Int (1024–65535) | Shared WebSocket listen port (default 4455) |
+| `source_id` | Text (info) | Unique source ID — enter this in the phone app |
 | `bound_port` | Text (info) | Actual bound port ("Active Port") — may differ if auto-assigned |
 | `connection_status` | Text (info) | Starting / Listening / Connected / Protocol error / Error / Stopped |
 | `connected_ip` | Text (info) | Connected phone IP |
@@ -197,13 +198,19 @@ bool run(uint16_t port, const KeepRunning& keep_running,
 
 ### Multi-Source Support
 
-Multiple ojowaptm sources can coexist in OBS. Each source instance has:
+Multiple ojowaptm sources share a **single WebSocket server** on one port.
+Each source:
 
-- Its own `ojowaptm_audio_data` with a dedicated `PcmJitterBuffer`
-- Its own `net_thread` running an independent `AudioWebSocketServer`
-- Its own per-server `client_reserved` flag (one phone client per source)
+- Has a unique `source_id` assigned by `AudioServerManager::register_source()`
+- Has its own `ojowaptm_audio_data` with a dedicated `PcmJitterBuffer`
+- Registers per-source callbacks (`SourceCallbacks`) with the shared server
+- Accepts one phone client independently
 
-When a source starts and its configured port is already in use, it scans
+The phone specifies the target source via a query parameter:
+`ws://host:port/audio?source=<source_id>`. When no source parameter is
+provided, source ID `1` is used for backward compatibility.
+
+When the server starts and its configured port is already in use, it scans
 up to 100 consecutive ports to find a free one. The actual port is reported
 in `bound_port`.
 

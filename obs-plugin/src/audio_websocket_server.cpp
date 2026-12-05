@@ -4,6 +4,7 @@
 #include <websocketpp/config/asio_no_tls.hpp>
 #include <websocketpp/server.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -32,12 +33,48 @@ std::string remote_ip(const std::string &endpoint)
     return host.empty() ? "unknown" : host;
 }
 
+// Extract the source ID from a resource like "/audio?source=3".
+// Returns 0 when no valid source parameter is present.
+uint16_t extract_source_id(const std::string &resource)
+{
+    const std::size_t query_pos = resource.find('?');
+    if (query_pos == std::string::npos)
+        return 0;
+    const std::string query = resource.substr(query_pos + 1);
+    const std::size_t source_pos = query.find("source=");
+    if (source_pos == std::string::npos)
+        return 0;
+    std::string value = query.substr(source_pos + 7);
+    // Stop at '&' if other params follow.
+    const std::size_t amp = value.find('&');
+    if (amp != std::string::npos)
+        value = value.substr(0, amp);
+    try {
+        const long parsed = std::stol(value);
+        if (parsed < 1 || parsed > 65535)
+            return 0;
+        return static_cast<uint16_t>(parsed);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Path is valid when it is exactly "/audio" or starts with "/audio?".
+bool is_audio_path(const std::string &resource)
+{
+    return resource == "/audio" ||
+           (resource.size() > 6 && resource.compare(0, 6, "/audio") == 0 &&
+            resource[6] == '?');
+}
+
 } // namespace
 
 bool AudioWebSocketServer::run(
     uint16_t port,
     const KeepRunning &keep_running,
-    const Callbacks &callbacks,
+    const ServerCallbacks &server_callbacks,
+    SourceMap &sources,
+    std::mutex &sources_mutex,
     std::string &error)
 {
     WebSocketServer server;
@@ -47,24 +84,44 @@ bool AudioWebSocketServer::run(
     server.set_reuse_addr(true);
     server.set_max_message_size(kSequenceSize + kMaxAudioPayloadSize);
 
-    bool client_reserved = false;
-    ConnectionHandle active_client;
-    std::string active_ip;
-    auto last_activity = std::chrono::steady_clock::now();
+    // Reverse lookup: connection handle -> source ID.
+    std::map<ConnectionHandle, uint16_t, std::owner_less<ConnectionHandle>>
+        connection_to_source;
+    std::mutex connection_mutex;
 
-    const auto release_client = [&](ConnectionHandle handle) {
-        if (!client_reserved || !same_connection(active_client, handle))
-            return;
-        client_reserved = false;
-        const std::string disconnected_ip = active_ip;
-        active_ip.clear();
-        if (callbacks.on_client_state)
-            callbacks.on_client_state(false, disconnected_ip);
+    const auto release_connection = [&](ConnectionHandle handle) {
+        uint16_t source_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(connection_mutex);
+            auto it = connection_to_source.find(handle);
+            if (it == connection_to_source.end())
+                return;
+            source_id = it->second;
+            connection_to_source.erase(it);
+        }
+        std::string disconnected_ip;
+        {
+            std::lock_guard<std::mutex> lock(sources_mutex);
+            auto it = sources.find(source_id);
+            if (it == sources.end())
+                return;
+            if (!it->second.connected)
+                return;
+            if (!same_connection(it->second.connection, handle))
+                return;
+            disconnected_ip = it->second.client_ip;
+            it->second.connected = false;
+            it->second.connection.reset();
+            it->second.client_ip.clear();
+            if (it->second.callbacks.on_client_state)
+                it->second.callbacks.on_client_state(false, disconnected_ip);
+        }
     };
 
     server.set_validate_handler([&](ConnectionHandle handle) {
         auto connection = server.get_con_from_hdl(handle);
-        if (connection->get_resource() != "/audio") {
+        const std::string &resource = connection->get_resource();
+        if (!is_audio_path(resource)) {
             connection->set_status(websocketpp::http::status_code::not_found);
             return false;
         }
@@ -73,46 +130,105 @@ bool AudioWebSocketServer::run(
             connection->set_status(websocketpp::http::status_code::bad_request);
             return false;
         }
-        if (client_reserved) {
-            connection->set_status(
-                websocketpp::http::status_code::service_unavailable);
-            return false;
+
+        // Source ID: explicit ?source=N, default to 1 for backward compat.
+        uint16_t source_id = extract_source_id(resource);
+        if (source_id == 0)
+            source_id = 1;
+
+        {
+            std::lock_guard<std::mutex> lock(sources_mutex);
+            auto it = sources.find(source_id);
+            if (it == sources.end()) {
+                connection->set_status(
+                    websocketpp::http::status_code::not_found);
+                return false;
+            }
+            if (it->second.connected) {
+                connection->set_status(
+                    websocketpp::http::status_code::service_unavailable);
+                return false;
+            }
+
+            websocketpp::lib::error_code ec;
+            connection->select_subprotocol(kWebSocketSubprotocol, ec);
+            if (ec) {
+                connection->set_status(
+                    websocketpp::http::status_code::bad_request);
+                return false;
+            }
+
+            it->second.connected = true;
+            it->second.connection = handle;
         }
 
-        websocketpp::lib::error_code ec;
-        connection->select_subprotocol(kWebSocketSubprotocol, ec);
-        if (ec) {
-            connection->set_status(websocketpp::http::status_code::bad_request);
-            return false;
+        {
+            std::lock_guard<std::mutex> lock(connection_mutex);
+            connection_to_source[handle] = source_id;
         }
-        client_reserved = true;
-        active_client = handle;
         return true;
     });
 
     server.set_open_handler([&](ConnectionHandle handle) {
         auto connection = server.get_con_from_hdl(handle);
-        active_ip = remote_ip(connection->get_remote_endpoint());
-        last_activity = std::chrono::steady_clock::now();
-        if (callbacks.on_client_state)
-            callbacks.on_client_state(true, active_ip);
+        const std::string ip = remote_ip(connection->get_remote_endpoint());
+
+        uint16_t source_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(connection_mutex);
+            auto it = connection_to_source.find(handle);
+            if (it != connection_to_source.end())
+                source_id = it->second;
+        }
+        if (source_id == 0)
+            return;
+
+        std::lock_guard<std::mutex> lock(sources_mutex);
+        auto it = sources.find(source_id);
+        if (it == sources.end())
+            return;
+        it->second.client_ip = ip;
+        it->second.last_activity = std::chrono::steady_clock::now();
+        if (it->second.callbacks.on_client_state)
+            it->second.callbacks.on_client_state(true, ip);
     });
 
     server.set_fail_handler([&](ConnectionHandle handle) {
-        release_client(handle);
+        release_connection(handle);
     });
     server.set_close_handler([&](ConnectionHandle handle) {
-        release_client(handle);
+        release_connection(handle);
     });
 
     server.set_message_handler(
         [&](ConnectionHandle handle, WebSocketServer::message_ptr message) {
+            // Resolve source ID for this connection.
+            uint16_t source_id = 0;
+            {
+                std::lock_guard<std::mutex> lock(connection_mutex);
+                auto it = connection_to_source.find(handle);
+                if (it != connection_to_source.end())
+                    source_id = it->second;
+            }
+            if (source_id == 0) {
+                websocketpp::lib::error_code ec;
+                server.close(handle, websocketpp::close::status::policy_violation,
+                             "Unknown source", ec);
+                return;
+            }
+
             if (message->get_opcode() != websocketpp::frame::opcode::binary) {
-                if (callbacks.on_protocol_error)
-                    callbacks.on_protocol_error("Audio messages must be binary");
+                std::string protocol_error = "Audio messages must be binary";
+                {
+                    std::lock_guard<std::mutex> lock(sources_mutex);
+                    auto it = sources.find(source_id);
+                    if (it != sources.end() &&
+                        it->second.callbacks.on_protocol_error)
+                        it->second.callbacks.on_protocol_error(protocol_error);
+                }
                 websocketpp::lib::error_code ec;
                 server.close(handle, websocketpp::close::status::protocol_error,
-                              "Audio messages must be binary", ec);
+                             protocol_error, ec);
                 return;
             }
 
@@ -122,25 +238,45 @@ bool AudioWebSocketServer::run(
             const auto *bytes = reinterpret_cast<const uint8_t *>(payload.data());
             if (!decode_audio_message(bytes, payload.size(), audio_message,
                                       message_error)) {
-                if (callbacks.on_protocol_error)
-                    callbacks.on_protocol_error(message_error);
+                {
+                    std::lock_guard<std::mutex> lock(sources_mutex);
+                    auto it = sources.find(source_id);
+                    if (it != sources.end() &&
+                        it->second.callbacks.on_protocol_error)
+                        it->second.callbacks.on_protocol_error(message_error);
+                }
                 websocketpp::lib::error_code ec;
                 server.close(handle, websocketpp::close::status::protocol_error,
-                              message_error, ec);
+                             message_error, ec);
                 return;
             }
-            if (!callbacks.on_audio_message ||
-                !callbacks.on_audio_message(audio_message.sequence,
-                                            audio_message.pcm,
-                                            audio_message.pcm_size,
-                                            message_error)) {
-                if (callbacks.on_protocol_error)
-                    callbacks.on_protocol_error(message_error);
+
+            bool accepted = false;
+            {
+                std::lock_guard<std::mutex> lock(sources_mutex);
+                auto it = sources.find(source_id);
+                if (it != sources.end() &&
+                    it->second.callbacks.on_audio_message) {
+                    accepted = it->second.callbacks.on_audio_message(
+                        audio_message.sequence, audio_message.pcm,
+                        audio_message.pcm_size, message_error);
+                    it->second.last_activity =
+                        std::chrono::steady_clock::now();
+                }
+            }
+            if (!accepted) {
+                if (message_error.empty())
+                    message_error = "Audio message rejected";
+                {
+                    std::lock_guard<std::mutex> lock(sources_mutex);
+                    auto it = sources.find(source_id);
+                    if (it != sources.end() &&
+                        it->second.callbacks.on_protocol_error)
+                        it->second.callbacks.on_protocol_error(message_error);
+                }
                 websocketpp::lib::error_code ec;
                 server.close(handle, websocketpp::close::status::policy_violation,
-                              message_error.empty() ? "Audio message rejected" :
-                                  message_error,
-                              ec);
+                             message_error, ec);
                 return;
             }
 
@@ -155,7 +291,6 @@ bool AudioWebSocketServer::run(
                               "Failed to acknowledge audio", close_error);
                 return;
             }
-            last_activity = std::chrono::steady_clock::now();
         });
 
     try {
@@ -170,8 +305,8 @@ bool AudioWebSocketServer::run(
             error = ec.message();
             return false;
         }
-        if (callbacks.on_listening)
-            callbacks.on_listening();
+        if (server_callbacks.on_listening)
+            server_callbacks.on_listening();
 
         auto timer = std::make_shared<websocketpp::lib::asio::steady_timer>(
             server.get_io_service());
@@ -187,16 +322,28 @@ bool AudioWebSocketServer::run(
                     return;
                 }
                 const auto now = std::chrono::steady_clock::now();
-                if (client_reserved &&
-                    now - last_activity > std::chrono::seconds(10)) {
+
+                // Per-source idle timeout (10 s).
+                std::vector<std::pair<uint16_t, ConnectionHandle>> timed_out;
+                {
+                    std::lock_guard<std::mutex> lock(sources_mutex);
+                    for (auto &[id, entry] : sources) {
+                        if (entry.connected &&
+                            now - entry.last_activity >
+                                std::chrono::seconds(10)) {
+                            timed_out.emplace_back(id, entry.connection);
+                        }
+                    }
+                }
+                for (auto &[id, handle] : timed_out) {
                     websocketpp::lib::error_code close_error;
-                    server.close(active_client,
-                                 websocketpp::close::status::going_away,
+                    server.close(handle, websocketpp::close::status::going_away,
                                  "Audio stream timed out", close_error);
                 }
+
                 if (now - last_metrics_update >= std::chrono::seconds(1)) {
-                    if (callbacks.on_metrics)
-                        callbacks.on_metrics();
+                    if (server_callbacks.on_metrics)
+                        server_callbacks.on_metrics();
                     last_metrics_update = now;
                 }
                 (*schedule_check)();
@@ -205,13 +352,30 @@ bool AudioWebSocketServer::run(
         (*schedule_check)();
         server.run();
         *schedule_check = {};
-        if (client_reserved)
-            release_client(active_client);
+
+        // Release any remaining connections.
+        std::vector<ConnectionHandle> remaining;
+        {
+            std::lock_guard<std::mutex> lock(connection_mutex);
+            for (auto &[handle, id] : connection_to_source)
+                remaining.push_back(handle);
+        }
+        for (auto &handle : remaining)
+            release_connection(handle);
+
         return true;
     } catch (const std::exception &exception) {
         error = exception.what();
-        if (client_reserved)
-            release_client(active_client);
+
+        std::vector<ConnectionHandle> remaining;
+        {
+            std::lock_guard<std::mutex> lock(connection_mutex);
+            for (auto &[handle, id] : connection_to_source)
+                remaining.push_back(handle);
+        }
+        for (auto &handle : remaining)
+            release_connection(handle);
+
         return false;
     }
 }

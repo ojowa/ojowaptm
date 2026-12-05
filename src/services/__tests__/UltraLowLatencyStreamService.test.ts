@@ -50,7 +50,7 @@ describe('UltraLowLatencyStreamService audio levels', () => {
   it('forwards native microphone levels to the stream state callback', async () => {
     const onStateChange = jest.fn();
     await UltraLowLatencyStreamService.connect(
-      { host: '127.0.0.1', port: 4455 },
+      { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange
     );
@@ -73,7 +73,7 @@ describe('UltraLowLatencyStreamService audio levels', () => {
     startCapture.mockClear();
     startCapture.mockResolvedValue(undefined);
     await UltraLowLatencyStreamService.connect(
-      { host: '127.0.0.1', port: 4455 },
+      { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange
     );
@@ -115,7 +115,7 @@ describe('UltraLowLatencyStreamService audio levels', () => {
   it('reports native phone queue and packet-drop metrics', async () => {
     const onStateChange = jest.fn();
     await UltraLowLatencyStreamService.connect(
-      { host: '127.0.0.1', port: 4455 },
+      { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange
     );
@@ -141,7 +141,7 @@ describe('UltraLowLatencyStreamService audio levels', () => {
     reactNativeMock.__mockAudioModule.isCapturing.mockReturnValue(false);
 
     const connection = UltraLowLatencyStreamService.connect(
-      { host: '127.0.0.1', port: 4455 },
+      { host: '127.0.0.1', port: 4455, sourceId: 1 },
       'mic',
       onStateChange
     );

@@ -231,9 +231,9 @@ static connect(
 ): Promise<boolean>
 ```
 
-Initiates a WebSocket connection to `ws://<host>:<port>/audio` with subprotocol
-`ojowaptm-audio-v1`. Returns a promise that resolves when the connection is
-established or fails after exhausting retries.
+Initiates a WebSocket connection to `ws://<host>:<port>/audio?source=<source_id>`
+with subprotocol `ojowaptm-audio-v1`. Returns a promise that resolves when the
+connection is established or fails after exhausting retries.
 
 Automatically disconnects any existing active session before starting.
 

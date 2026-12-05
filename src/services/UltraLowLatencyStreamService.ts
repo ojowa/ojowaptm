@@ -26,7 +26,7 @@ import {
 const { UltraLowLatencyAudio } = NativeModules as {
   UltraLowLatencyAudio?: {
     setAudioSource(source: AudioSource): Promise<void>;
-    setServer(host: string, port: number): void;
+    setServer(host: string, port: number, sourceId: number): void;
     setMuted(muted: boolean): void;
     resetSessionMetrics(): Promise<void>;
     startCapture(): Promise<void>;
@@ -368,7 +368,11 @@ export class UltraLowLatencyStreamService {
       if (!this.isCurrentOperation(generation)) return false;
       await UltraLowLatencyAudio.resetSessionMetrics();
       if (!this.isCurrentOperation(generation)) return false;
-      UltraLowLatencyAudio.setServer(connection.host, connection.port);
+      UltraLowLatencyAudio.setServer(
+        connection.host,
+        connection.port,
+        connection.sourceId || 1
+      );
       await UltraLowLatencyAudio.setAudioSource(audioSource);
       if (!this.isCurrentOperation(generation)) return false;
       this.captureStartInProgress = false;

@@ -45,6 +45,7 @@ export interface StreamState {
 export interface ObsConnection {
   host: string;
   port: number;
+  sourceId: number;
 }
 
 export interface ObsServerInfo {

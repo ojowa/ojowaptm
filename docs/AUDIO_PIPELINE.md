@@ -16,9 +16,10 @@ Android microphone
 
 The standard React Native path sends through the global WebSocket API. The
 ultra-low-latency path captures and sends natively with OkHttp. Both negotiate
-the same `ojowaptm-audio-v1` subprotocol and use `ws://<OBS-host>:4455/audio`
-by default. Network failures retry up to 10 consecutive times with a capped
-increasing delay; a successful reconnection resets the retry budget.
+the same `ojowaptm-audio-v1` subprotocol and use
+`ws://<OBS-host>:4455/audio?source=<source_id>` by default (source ID defaults
+to `1` when omitted). Network failures retry up to 10 consecutive times with a
+capped increasing delay; a successful reconnection resets the retry budget.
 
 ## WebSocket Audio Contract
 

@@ -149,7 +149,8 @@ export class WebSocketStreamService {
       !(connection.host.startsWith('[') && connection.host.endsWith(']'))
       ? `[${connection.host}]`
       : connection.host;
-    return `ws://${host}:${connection.port}${AUDIO_WEBSOCKET_PATH}`;
+    const sourceId = connection.sourceId || 1;
+    return `ws://${host}:${connection.port}${AUDIO_WEBSOCKET_PATH}?source=${sourceId}`;
   }
 
   private static isCurrent(session: ConnectionSession): boolean {

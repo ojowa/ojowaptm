@@ -94,7 +94,7 @@ Native-only ultra-low-latency path. Bypasses the JS bridge for audio data:
 | `AUDIO_FORMAT` | `ENCODING_PCM_16BIT` |
 | `CHUNK_MS` | `5` ms |
 | `WEBSOCKET_SUBPROTOCOL` | `"ojowaptm-audio-v1"` |
-| `WEBSOCKET_PATH` | `"/audio"` |
+| `WEBSOCKET_PATH` | `"/audio?source=<source_id>"` (source ID defaults to 1) |
 | `SEQUENCE_SIZE` | `4` bytes |
 | `MAX_PAYLOAD_SIZE` | `8192` bytes |
 | `MAX_PENDING_ACKS` | `256` |

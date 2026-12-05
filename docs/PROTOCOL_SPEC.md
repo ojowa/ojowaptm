@@ -2,7 +2,7 @@
 
 **Version:** v1  
 **Subprotocol:** `ojowaptm-audio-v1`  
-**Endpoint:** `ws://<OBS-host>:<port>/audio` (default port 4455)
+**Endpoint:** `ws://<OBS-host>:<port>/audio?source=<source_id>` (default port 4455, default source ID 1)
 
 This is the language-agnostic wire protocol between the ojowaPTM Android app
 and the ojowaPTM OBS plugin. It is implemented in:
@@ -18,7 +18,7 @@ and the ojowaPTM OBS plugin. It is implemented in:
 | Property | Value |
 |----------|-------|
 | Scheme | `ws://` (no TLS, no authentication) |
-| Path | `/audio` |
+| Path | `/audio?source=<source_id>` (source ID defaults to `1` when omitted) |
 | Subprotocol | `ojowaptm-audio-v1` (required in `Sec-WebSocket-Protocol`) |
 | Message type | Binary frames only |
 | Max message size | 8196 bytes (4-byte sequence + 8192-byte payload) |
@@ -94,8 +94,9 @@ and wait for the matching ACK. The test:
 | Condition | Close Code | Reason |
 |-----------|------------|--------|
 | Wrong resource (not `/audio`) | 404 | Not found |
+| Unknown source ID (no registered source) | 404 | Not found |
 | Missing/incorrect subprotocol | 400 | Bad request |
-| Client already connected | 503 | Service unavailable |
+| Source already has a connected client | 503 | Service unavailable |
 | Non-binary message | 1002 | Protocol error |
 | Invalid audio message | 1008 | Policy violation |
 | Send/ack failure | 1011 | Internal error |
