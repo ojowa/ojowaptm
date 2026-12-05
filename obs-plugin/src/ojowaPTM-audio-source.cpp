@@ -489,6 +489,12 @@ static void ojowaptm_audio_destroy(void *data) {
         d->net_thread->join();
         delete d->net_thread;
     }
+    d->audio_buffer.clear();
+    d->client_connected.store(false);
+    d->has_audio_frames.store(false);
+    d->has_rendered_audio.store(false);
+    d->input_rms_level.store(0.0f);
+    d->output_rms_level.store(0.0f);
     delete d;
 }
 
@@ -497,6 +503,8 @@ static bool ojowaptm_audio_render(void *data, uint64_t *ts_out,
                                    uint32_t mixers, size_t channels,
                                    size_t sample_rate) {
     auto *d = static_cast<ojowaptm_audio_data *>(data);
+    if (!d->running.load())
+        return false;
     if (channels == 0 || channels > MAX_AUDIO_CHANNELS ||
         sample_rate != ojowaptm::kSampleRate) {
         d->unsupported_obs_format.store(true);
