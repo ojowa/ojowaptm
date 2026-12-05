@@ -110,7 +110,7 @@ Acquires/releases a `PARTIAL_WAKE_LOCK` to keep the CPU awake while connected.
 | `acquireWakeLock` | `() → void` | Acquires partial wake lock named `"ojowaPTM::WakeLock"` |
 | `releaseWakeLock` | `() → void` | Releases and nulls the wake lock |
 
-Called from `HomeScreen.useKeepAwake(state.isStreaming)`.
+Called from `HomeScreen.useKeepAwake(state.isActive)`.
 
 ---
 

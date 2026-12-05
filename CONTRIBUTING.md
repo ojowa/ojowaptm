@@ -11,7 +11,7 @@ ojowaPTM/
 ├── docs/                    # All documentation (architecture, deployment, pipeline, audits)
 ├── src/                     # React Native TypeScript source
 │   ├── services/            # Audio capture, WebSocket stream, protocol
-│   └── screens/             # HomeScreen, StreamingScreen
+│   └── screens/             # HomeScreen, ConnectedScreen
 ├── .github/workflows/       # CI/CD (Android CI, OBS plugin CI)
 ├── README.md                # User + developer guide
 └── docs/mobile-obs-end-to-end-audit.md  # Code audit and remediation record

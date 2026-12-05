@@ -1,6 +1,6 @@
 /**
  * src/styles/common.ts — Shared design tokens and styles for ojowaPTM screens.
- * Extracted to prevent UI drift between HomeScreen and StreamingScreen.
+ * Extracted to prevent UI drift between HomeScreen and ConnectedScreen.
  */
 
 import { StyleSheet, TextStyle, ViewStyle } from 'react-native';

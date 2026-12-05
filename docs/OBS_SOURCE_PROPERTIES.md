@@ -25,7 +25,7 @@ You can add **multiple ojowaptm sources** to OBS. All sources share a **single W
 
 1. In OBS, check the **Source ID** property of the source you want to feed
 2. In the phone app, enter the OBS PC IP, the shared WebSocket port, and the **Source ID**
-3. Start streaming — audio is routed only to the source matching that ID
+3. Connect — audio is routed only to the source matching that ID
 
 ### Port sharing
 

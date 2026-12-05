@@ -42,22 +42,23 @@ npm start
 2. Find your phone's IP address shown on the app screen.
 3. In OBS, add the **ojowaptm** audio source. The plugin starts its
    WebSocket listener when this source instance is created.
-4. In the app, enter the **OBS PC IP address** and active port
-   shown in the OBS source properties (default `4455`).
-5. Tap **START STREAMING**.
+4. In the app, enter the **OBS PC IP address**, active port, and **Source ID**
+   shown in the OBS source properties (default port `4455`, source ID `1`).
+5. Tap **CONNECT**. Microphone capture and audio transmission start
+   immediately — there is no separate step.
 6. Your phone's mic audio now appears in OBS.
 
 The source's **WebSocket Listen Port** setting is applied while the source is
 running. The plugin reports port `0` during a rebind or bind failure.
 Port `4455` is also commonly used by OBS's built-in WebSocket server,
 so choose a different plugin port if it cannot bind.
-Both streaming modes automatically reconnect network failures with up to 10
+The app automatically reconnects network failures with up to 10
 consecutive retries and a 1–10 second increasing delay; a successful
-reconnection resets the retry budget. Tap **CANCEL CONNECTION** while
-connecting or **STOP STREAMING** while live to cancel retries and release the
-stream. The app locks its target host and port for the duration of a connection
-session; cancel or stop before changing them. The OBS plugin applies its
-**Listen Port** change by rebinding its listener.
+reconnection resets the retry budget. Tap **CANCEL** while
+connecting or **DISCONNECT** while live to cancel retries and release the
+connection. The app locks its target host, port, and source ID for the
+duration of a connection session; cancel or disconnect before changing them.
+The OBS plugin applies its **Listen Port** change by rebinding its listener.
 
 ## Security Note
 
@@ -157,7 +158,7 @@ oldest queued frame on overflow to avoid stale audio accumulating.
 > TCP-based app/plugin builds. Deploy the updated mobile app and OBS plugin
 > together.
 
-The phone's streaming screen reports native queue depth, pending acknowledgments,
+The phone's connected screen reports native queue depth, pending acknowledgments,
 and dropped packets; transport ACK RTT measures receipt/queueing, not playback.
 The OBS source properties report the active listener port, connection status,
 connected phone, listener errors, audio queue depth/age, dropped packets, and
@@ -167,7 +168,7 @@ at 48 kHz mono s16le; OBS output must be 48 kHz.
 ## Files
 - `src/App.tsx` — Navigation root
 - `src/screens/HomeScreen.tsx` — Main UI: connect, mute, level meter
-- `src/screens/StreamingScreen.tsx` — Connected screen: RTT, meters, disconnect/mute
+- `src/screens/ConnectedScreen.tsx` — Connected screen: RTT, meters, disconnect/mute
 - `src/services/ObsProtocol.ts` — Shared message encoding and ACK tracking
 - `src/services/UltraLowLatencyStreamService.ts` — Transport facade: connect, reconnects, connection test, transport metrics
 - `src/types.ts` — Shared types & constants

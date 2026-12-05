@@ -31,7 +31,7 @@ Android Mic
 Audio data never crosses the JS bridge. Only control events (RTT, stats, level,
 errors) cross the bridge via React Native NativeEventEmitter. Connecting starts
 microphone capture and audio transmission immediately — there is no separate
-"start streaming" step.
+start step after the connection succeeds.
 
 ### OBS Plugin Receiver
 
@@ -57,7 +57,7 @@ Phone WebSocket client
 ┌─────────────────────────────────────────────────────────────────────┐
 │                         ANDROID PHONE                               │
 │  ┌─────────────┐  ┌──────────────────────────────────────────────┐ │
-│  │  HomeScreen │  │  StreamingScreen (connected view)            │ │
+│  │  HomeScreen │  │  ConnectedScreen (connected view)            │ │
 │  │  (React)    │  │  (React)                                     │ │
 │  └──────┬──────┘  └────────────────────┬─────────────────────────┘ │
 │         │                              │                            │

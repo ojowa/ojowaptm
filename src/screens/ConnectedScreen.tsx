@@ -1,5 +1,5 @@
 /**
- * StreamingScreen.tsx — ojowaPTM connected screen.
+ * ConnectedScreen.tsx — ojowaPTM connected screen.
  * Shows real-time meters, OBS round-trip time, and disconnect/mute controls.
  * Shown while connected; audio is already flowing to OBS.
  */
@@ -17,7 +17,7 @@ import type { AudioSource, ObsConnection, StreamState } from '../types';
 import { AUDIO_SOURCE_OPTIONS } from '../types';
 import { monotonicNowMs } from '../services/ObsProtocol';
 
-type StreamingScreenProps = {
+type ConnectedScreenProps = {
   connection: ObsConnection;
   state: StreamState;
   phoneIp: string;
@@ -29,7 +29,7 @@ type StreamingScreenProps = {
 
 const RTT_STALE_AFTER_MS = 2000;
 
-export default function StreamingScreen({
+export default function ConnectedScreen({
   connection,
   state,
   phoneIp,
@@ -37,7 +37,7 @@ export default function StreamingScreen({
   onToggleMute,
   onUpdateAudioSource,
   audioSource,
-}: StreamingScreenProps) {
+}: ConnectedScreenProps) {
   const [now, setNow] = useState(monotonicNowMs());
   const levelWidth = `${state.level * 100}%` as `${number}%`;
   const rttMs = state.metrics.rttMs;
@@ -71,7 +71,7 @@ export default function StreamingScreen({
       <View style={styles.card}>
         <View style={styles.statusRow}>
           <Text style={styles.sectionTitle}>Connection</Text>
-          <View style={[styles.statusBadge, state.isConnected ? styles.statusStreaming : styles.statusConnecting]}>
+          <View style={[styles.statusBadge, state.isConnected ? styles.statusActive : styles.statusConnecting]}>
             <Text style={styles.statusText}>
               {state.isConnected
                 ? 'LIVE'
@@ -241,7 +241,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 20,
   },
-  statusStreaming: {
+  statusActive: {
     backgroundColor: '#1a3d2e',
     borderWidth: 1,
     borderColor: '#30d158',

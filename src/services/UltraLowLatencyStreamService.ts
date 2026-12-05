@@ -1,7 +1,7 @@
 /**
  * UltraLowLatencyStreamService.ts
  * 
- * Native-only ultra-low latency audio streaming.
+ * Native-only ultra-low latency audio transport.
  * Bypasses JS bridge entirely for audio data path.
  * 
  * Architecture:
@@ -61,7 +61,7 @@ type CaptureError = {
 
 export class UltraLowLatencyStreamService {
   private static onStateChange: StateChange | null = null;
-  private static isStreaming = false;
+  private static isActive = false;
   private static errorEmitter: NativeEventEmitter | null = null;
   private static errorSubscription: EmitterSubscription | null = null;
   private static rttSubscription: EmitterSubscription | null = null;
@@ -141,7 +141,7 @@ export class UltraLowLatencyStreamService {
         this.lastCaptureError = this.classifyError(params?.message ?? '');
         Logger.error('UltraLowLatency native error:', this.lastCaptureError);
         if (this.captureStartInProgress || this.reconnecting) return;
-        if (this.isStreaming && this.isRetryable(this.lastCaptureError)) {
+        if (this.isActive && this.isRetryable(this.lastCaptureError)) {
           this.reconnecting = true;
           void this.startCaptureWithRetry(
             this.operationGeneration,
@@ -149,7 +149,7 @@ export class UltraLowLatencyStreamService {
           );
           return;
         }
-        this.isStreaming = false;
+        this.isActive = false;
         this.onStateChange?.({
           connected: false,
           error: this.lastCaptureError.message,
@@ -162,7 +162,7 @@ export class UltraLowLatencyStreamService {
       'onRtt',
       (params: { rttMs?: number }) => {
         if (typeof params?.rttMs !== 'number' || !Number.isFinite(params.rttMs)) return;
-        if (!this.isStreaming || !UltraLowLatencyAudio?.isCapturing()) return;
+        if (!this.isActive || !UltraLowLatencyAudio?.isCapturing()) return;
         this.onStateChange?.({
           connected: true,
           error: null,
@@ -179,7 +179,7 @@ export class UltraLowLatencyStreamService {
         queuedPackets?: number;
         pendingAcks?: number;
       }) => {
-        if (!this.isStreaming) return;
+        if (!this.isActive) return;
         this.onStateChange?.({
           connected: this.isConnected(),
           error: null,
@@ -195,7 +195,7 @@ export class UltraLowLatencyStreamService {
       'onAudioLevel',
       (params: { level?: number }) => {
         if (typeof params?.level !== 'number' || !Number.isFinite(params.level)) return;
-        if (!this.isStreaming || !UltraLowLatencyAudio?.isCapturing()) return;
+        if (!this.isActive || !UltraLowLatencyAudio?.isCapturing()) return;
         this.onStateChange?.({
           connected: true,
           error: null,
@@ -239,7 +239,7 @@ export class UltraLowLatencyStreamService {
         resolve(
           continueRetry &&
             this.isCurrentOperation(generation) &&
-            this.isStreaming
+            this.isActive
         );
       };
       this.cancelRetry = () => finish(false);
@@ -254,10 +254,10 @@ export class UltraLowLatencyStreamService {
     let failure = initialFailure;
     let attempt = 0;
 
-    while (this.isCurrentOperation(generation) && this.isStreaming) {
+    while (this.isCurrentOperation(generation) && this.isActive) {
       if (failure) {
         if (!this.isRetryable(failure) || attempt >= MAX_RECONNECT_ATTEMPTS) {
-          this.isStreaming = false;
+          this.isActive = false;
           this.reconnecting = false;
           try {
             await UltraLowLatencyAudio!.stopCapture();
@@ -309,7 +309,7 @@ export class UltraLowLatencyStreamService {
           throw new Error('Native audio capture did not start');
         }
 
-        this.isStreaming = true;
+        this.isActive = true;
         this.reconnecting = false;
         this.onStateChange?.({
           connected: true,
@@ -342,7 +342,7 @@ export class UltraLowLatencyStreamService {
   ): Promise<boolean> {
     const generation = ++this.operationGeneration;
     this.cancelRetry?.();
-    this.isStreaming = false;
+    this.isActive = false;
     this.reconnecting = false;
     this.captureStartInProgress = true;
     UltraLowLatencyStreamService.onStateChange = onStateChange;
@@ -376,7 +376,7 @@ export class UltraLowLatencyStreamService {
       await UltraLowLatencyAudio.setAudioSource(audioSource);
       if (!this.isCurrentOperation(generation)) return false;
       this.captureStartInProgress = false;
-      this.isStreaming = true;
+      this.isActive = true;
       return await this.startCaptureWithRetry(generation);
     } catch (error) {
       this.captureStartInProgress = false;
@@ -385,7 +385,7 @@ export class UltraLowLatencyStreamService {
       const failure = this.classifyError(
         captured?.message ?? (error instanceof Error ? error.message : String(error))
       );
-      this.isStreaming = false;
+      this.isActive = false;
       this.reconnecting = false;
       onStateChange({
         connected: false,
@@ -430,14 +430,14 @@ export class UltraLowLatencyStreamService {
   }
 
   static isConnected(): boolean {
-    return UltraLowLatencyStreamService.isStreaming && (UltraLowLatencyAudio?.isCapturing() ?? false);
+    return UltraLowLatencyStreamService.isActive && (UltraLowLatencyAudio?.isCapturing() ?? false);
   }
 
   static async disconnect(): Promise<boolean> {
     this.operationGeneration += 1;
     this.cancelRetry?.();
     this.reconnecting = false;
-    this.isStreaming = false;
+    this.isActive = false;
     this.captureStartInProgress = false;
     let stopSucceeded = true;
     if (UltraLowLatencyAudio) {

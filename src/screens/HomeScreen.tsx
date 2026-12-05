@@ -23,7 +23,7 @@ import {
   MAX_RECONNECT_ATTEMPTS,
   UltraLowLatencyStreamService,
 } from '../services/UltraLowLatencyStreamService';
-import StreamingScreen from './StreamingScreen';
+import ConnectedScreen from './ConnectedScreen';
 import { Logger } from '../utils/Logger';
 import type {
   AudioSource,
@@ -123,7 +123,7 @@ export default function HomeScreen() {
   });
   const [state, setState] = useState<StreamState>({
     isConnected: false,
-    isStreaming: false,
+    isActive: false,
     isConnecting: false,
     isStopping: false,
     isReconnecting: false,
@@ -190,7 +190,7 @@ export default function HomeScreen() {
       setState((prev) => ({
         ...prev,
         isConnected: false,
-        isStreaming: false,
+        isActive: false,
         isConnecting: false,
         isStopping: true,
         isReconnecting: false,
@@ -220,7 +220,7 @@ export default function HomeScreen() {
         setState((prev) => ({
           ...prev,
           isConnected: false,
-          isStreaming: false,
+          isActive: false,
           isConnecting: false,
           isStopping: false,
           isMuted: false,
@@ -238,7 +238,7 @@ export default function HomeScreen() {
         setState((prev) => ({
           ...prev,
           isConnected: false,
-          isStreaming: false,
+          isActive: false,
           isConnecting: false,
           isStopping: false,
           isMuted: false,
@@ -305,7 +305,7 @@ export default function HomeScreen() {
   };
 
   const updateAudioSource = async (source: AudioSource) => {
-    if (state.isStreaming) {
+    if (state.isActive) {
       Alert.alert(
         'Disconnect to change source',
         'The audio source can only be changed before connecting.'
@@ -408,7 +408,7 @@ export default function HomeScreen() {
       await stopStream();
       return;
     }
-    if (state.isStreaming) {
+    if (state.isActive) {
       await stopStream();
       return;
     }
@@ -426,7 +426,7 @@ export default function HomeScreen() {
       errorType: null,
       nativeError: null,
       isConnecting: true,
-      isStreaming: false,
+      isActive: false,
       isStopping: false,
       isReconnecting: false,
       retryAttempt: null,
@@ -457,7 +457,7 @@ export default function HomeScreen() {
       const onTransportState = (next: TransportState) => handleStateChange(next, operation);
 
       // Connecting starts microphone capture and audio transmission
-      // immediately — there is no separate "start streaming" step.
+      // immediately — there is no separate "start" step after connect succeeds.
       UltraLowLatencyStreamService.setMuted(isMutedRef.current);
       const connected = await UltraLowLatencyStreamService.connect(
         connection,
@@ -470,7 +470,7 @@ export default function HomeScreen() {
       setState((prev) => ({
         ...prev,
         isConnected: true,
-        isStreaming: true,
+        isActive: true,
         isConnecting: false,
         isReconnecting: false,
         retryAttempt: null,
@@ -534,15 +534,15 @@ export default function HomeScreen() {
     }
   };
 
-  useKeepAwake(state.isStreaming);
+  useKeepAwake(state.isActive);
 
   const handleStopStream = useCallback(() => {
     void stopStream();
   }, [stopStream]);
 
-  if (state.isStreaming) {
+  if (state.isActive) {
     return (
-      <StreamingScreen
+      <ConnectedScreen
         connection={connection}
         state={state}
         phoneIp={ipAddress}
@@ -652,13 +652,13 @@ export default function HomeScreen() {
 
       <View style={styles.controls}>
         <TouchableOpacity
-          style={[styles.button, state.isStreaming ? styles.buttonLive : styles.buttonIdle, state.isConnecting && styles.buttonConnecting]}
+          style={[styles.button, state.isActive ? styles.buttonLive : styles.buttonIdle, state.isConnecting && styles.buttonConnecting]}
           onPress={toggleConnection}
           disabled={state.isStopping || isTestingConnection}
         >
           {(state.isConnecting || state.isStopping) && <ActivityIndicator size="small" color="#fff" style={styles.buttonSpinner} />}
           <Text style={styles.buttonText}>
-            {state.isStopping ? 'DISCONNECTING…' : state.isConnecting ? 'CANCEL' : state.isStreaming ? 'DISCONNECT' : 'CONNECT'}
+            {state.isStopping ? 'DISCONNECTING…' : state.isConnecting ? 'CANCEL' : state.isActive ? 'DISCONNECT' : 'CONNECT'}
           </Text>
         </TouchableOpacity>
 

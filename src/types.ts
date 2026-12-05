@@ -25,7 +25,7 @@ export interface StreamMetrics {
 
 export interface StreamState {
   isConnected: boolean;
-  isStreaming: boolean;
+  isActive: boolean;
   isConnecting: boolean;
   isStopping: boolean;
   isReconnecting: boolean;

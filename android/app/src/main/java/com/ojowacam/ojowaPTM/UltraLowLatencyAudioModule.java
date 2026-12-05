@@ -201,7 +201,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
             );
             networkThread.start();
             captureThread.start();
-            Log.i(TAG, "WebSocket audio streaming started");
+            Log.i(TAG, "WebSocket audio transport started");
             promise.resolve(null);
         } catch (Exception e) {
             isRunning.set(false);
@@ -471,7 +471,7 @@ public class UltraLowLatencyAudioModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void resetSessionMetrics(Promise promise) {
         if (isRunning.get()) {
-            promise.reject("E_AUDIO_BUSY", "Cannot reset metrics while streaming");
+            promise.reject("E_AUDIO_BUSY", "Cannot reset metrics while connected");
             return;
         }
         framesSent.set(0);

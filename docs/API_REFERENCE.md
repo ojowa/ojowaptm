@@ -13,7 +13,7 @@ utility logger, and design tokens.
 2. [Protocol (`src/services/ObsProtocol.ts`)](#protocol-src-services-obsp protocolts)
 3. [Ultra-Low-Latency Stream Service (`src/services/UltraLowLatencyStreamService.ts`)](#ultra-low-latency-stream-service)
 4. [Home Screen (`src/screens/HomeScreen.tsx`)](#home-screen)
-5. [Streaming Screen (`src/screens/StreamingScreen.tsx`)](#streaming-screen)
+5. [Connected Screen (`src/screens/ConnectedScreen.tsx`)](#connected-screen)
 6. [App Root (`src/App.tsx`)](#app-root)
 7. [Logger (`src/utils/Logger.ts`)](#logger)
 8. [Design Tokens (`src/styles/common.ts`)](#design-tokens)
@@ -77,7 +77,7 @@ export interface StreamMetrics {
 ```ts
 export interface StreamState {
   isConnected: boolean;
-  isStreaming: boolean;
+  isActive: boolean;
   isConnecting: boolean;
   isStopping: boolean;
   isReconnecting: boolean;
@@ -196,7 +196,7 @@ Throws if `performance.now` is unavailable.
 
 **File:** `src/services/UltraLowLatencyStreamService.ts`
 
-Native-only audio transport — the app's sole streaming path. Bypasses the JS
+Native-only audio transport — the app's sole path for audio. Bypasses the JS
 bridge for audio data: `Mic → AudioRecord (5 ms chunks) → Native WebSocket
 (OkHttp) → OBS Plugin`.
 
@@ -233,7 +233,7 @@ bridge for audio data: `Mic → AudioRecord (5 ms chunks) → Native WebSocket
 
 On retryable network failure, the service retries up to `MAX_RECONNECT_ATTEMPTS`
 (10) with 1–10 s increasing delay. Non-retryable errors (subprotocol mismatch,
-invalid ACK, text message) stop streaming immediately.
+invalid ACK, text message) stop the connection immediately.
 
 ---
 
@@ -264,9 +264,9 @@ Main connection and configuration screen.
 
 ---
 
-## Streaming Screen (`src/screens/StreamingScreen.tsx`)
+## Connected Screen (`src/screens/ConnectedScreen.tsx`)
 
-**File:** `src/screens/StreamingScreen.tsx`
+**File:** `src/screens/ConnectedScreen.tsx`
 
 Connected screen shown while audio is flowing to OBS, with real-time meters,
 RTT, and transport diagnostics.

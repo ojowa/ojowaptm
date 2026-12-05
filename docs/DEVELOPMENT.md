@@ -18,7 +18,7 @@ ojowaPTM/
 │   │   ├── ObsProtocol.ts
 │   │   ├── UltraLowLatencyStreamService.ts
 │   │   └── __tests__/       # Jest test suites
-│   ├── screens/             # HomeScreen, StreamingScreen
+│   ├── screens/             # HomeScreen, ConnectedScreen
 │   ├── styles/              # Design tokens (common.ts)
 │   └── utils/               # Logger
 ├── docs/                    # All documentation
