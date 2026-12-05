@@ -49,7 +49,7 @@ private:
     AudioServerManager(const AudioServerManager &) = delete;
     AudioServerManager &operator=(const AudioServerManager &) = delete;
 
-    void server_thread_proc(uint16_t port);
+    void server_thread_proc();
 
     mutable std::mutex mutex_;
     AudioWebSocketServer::SourceMap sources_;
